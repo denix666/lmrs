@@ -19,14 +19,6 @@ The benchmark sizes its KV cache from the encoded prompt length. Its decode
 rate counts decode forward passes, excluding the first token sampled from
 prefill logits.
 
-Model/hardware-specific measurements:
-
-- [lmrs 0.2.0 on Pascal/P620](pascal-cuda.md#lmrs-benchmark), with an independent
-  reference benchmark reported separately.
-- [Qwen3.5-2B CPU throughput and memory](qwen35-2b.md#local-throughput-and-memory).
-- [Long-context validation](testing.md#long-context-validation), including
-  capacity, transport and cache checks that do not establish model quality.
-
 ## CUDA on NVIDIA Tesla T4 (FP16 baseline)
 
 Measured before the long-context/Q8/offload changes on a Tesla T4 (16 GB class), driver 535.274.02, CUDA 12.0, with a

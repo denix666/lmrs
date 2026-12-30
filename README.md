@@ -6,7 +6,7 @@
 
 **A local LLM inference server with its own Rust engine and CPU/CUDA backends.**
 
-Version **0.2.0**
+#
 
 </div>
 

@@ -49,6 +49,3 @@ prefixes, but increase cache memory; they do not multiply single-request speed.
 CUDA requires no C++ source compiler or NVRTC at runtime: the NVIDIA driver JITs
 the embedded PTX. CPU/GPU selection applies at startup; prefix caches remain in
 the selected backend's memory and are discarded when the process exits.
-
-See [GPU regression tests](testing.md#cuda-regressions),
-[API cache semantics](api.md#prefix-caching), and [performance](performance.md).

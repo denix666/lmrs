@@ -107,7 +107,3 @@ Weights, tokenizer, temporary buffers and driver overhead are additional.
 MiB limits are conservative planning estimates, not OS-enforced quotas.
 Other processes can change available memory after planning. Remove optional
 factor/budget entries from TOML, or pass `auto` explicitly, to restore automatic values.
-
-See [CUDA memory and slots](cuda.md), [multi-GPU placement](multi-gpu.md),
-[Qwen3.5-2B](qwen35-2b.md), [Qwen3.6-35B-A3B](qwen36-35b.md), and
-[long-context validation](testing.md#long-context-validation).

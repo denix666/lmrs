@@ -62,6 +62,3 @@ loginctl show-user "$USER" -p Linger
 ```
 
 Installing or enabling this unit does not itself enable lingering.
-
-For the old service name and configuration paths, see
-[upgrading from 0.1.x](getting-started.md#upgrading-from-new-lmrs-01x).

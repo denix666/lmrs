@@ -190,11 +190,6 @@ an invalid artifact never replaces the completed model.
 
 ### 7. Extend compact GPU weights and consider expert offload — P2, large
 
-**0.2.0 update:** native Q4_K/Q5_K/Q6_K storage and GPU kernels are implemented
-alongside Q8_0, with prefill workspace planning and P620 numerical checks. See
-[Pascal CUDA validation](pascal-cuda.md). RAM offload still covers KV layers,
-not model weights.
-
 **Impact:** small GGUF file size does not imply low GPU residency. This directly
 limits which hardware can load the full 35B model.
 
