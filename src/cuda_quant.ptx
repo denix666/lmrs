@@ -1,0 +1,188 @@
+// Native GGUF K-quant weights. The tensor format is uniform across each warp.
+// Each row is a multiple of 256 elements. Match scalar GGUF dequantization.
+.func (.reg .f32 %result) load_kquant(
+ .reg .u64 %base, .reg .u32 %kind, .reg .u32 %col
+) {
+ .reg .pred %p; .reg .b32 %r<32>; .reg .b64 %d<8>;
+ .reg .b16 %h; .reg .f32 %f<8>;
+ shr.u32 %r0,%col,8; and.b32 %r1,%col,255;
+ mov.u32 %r2,144;
+ setp.eq.u32 %p,%kind,13; @%p mov.u32 %r2,176;
+ setp.eq.u32 %p,%kind,14; @%p mov.u32 %r2,210;
+ mul.wide.u32 %d0,%r0,%r2; add.u64 %d0,%base,%d0;
+ setp.eq.u32 %p,%kind,14; @%p bra SIX;
+
+ // Q4_K/Q5_K: two half scales, packed six-bit scale/min, low/high nibbles.
+ shr.u32 %r3,%r1,5; and.b32 %r4,%r1,31;
+ add.u64 %d1,%d0,4;
+ setp.lt.u32 %p,%r3,4; @%p bra LOW_SCALE;
+ add.u32 %r5,%r3,4; cvt.u64.u32 %d2,%r5; add.u64 %d2,%d1,%d2;
+ ld.global.u8 %r6,[%d2]; and.b32 %r7,%r6,15; shr.u32 %r8,%r6,4;
+ sub.u32 %r5,%r3,4; cvt.u64.u32 %d2,%r5; add.u64 %d2,%d1,%d2;
+ ld.global.u8 %r6,[%d2]; shr.u32 %r6,%r6,6; shl.b32 %r6,%r6,4; or.b32 %r7,%r7,%r6;
+ cvt.u64.u32 %d2,%r3; add.u64 %d2,%d1,%d2;
+ ld.global.u8 %r6,[%d2]; shr.u32 %r6,%r6,6; shl.b32 %r6,%r6,4; or.b32 %r8,%r8,%r6;
+ bra SCALED;
+LOW_SCALE:
+ cvt.u64.u32 %d2,%r3; add.u64 %d2,%d1,%d2;
+ ld.global.u8 %r7,[%d2]; and.b32 %r7,%r7,63;
+ ld.global.u8 %r8,[%d2+4]; and.b32 %r8,%r8,63;
+SCALED:
+ shr.u32 %r5,%r3,1; shl.b32 %r5,%r5,5; add.u32 %r5,%r5,%r4;
+ mov.u32 %r9,16; setp.eq.u32 %p,%kind,13; @%p mov.u32 %r9,48;
+ add.u32 %r5,%r5,%r9; cvt.u64.u32 %d2,%r5; add.u64 %d2,%d0,%d2;
+ ld.global.u8 %r10,[%d2]; and.b32 %r11,%r3,1; shl.b32 %r11,%r11,2;
+ shr.u32 %r10,%r10,%r11; and.b32 %r10,%r10,15;
+ setp.ne.u32 %p,%kind,13; @%p bra FOUR_VALUE;
+ add.u32 %r5,%r4,16; cvt.u64.u32 %d2,%r5; add.u64 %d2,%d0,%d2;
+ ld.global.u8 %r11,[%d2]; shr.u32 %r11,%r11,%r3; and.b32 %r11,%r11,1;
+ shl.b32 %r11,%r11,4; or.b32 %r10,%r10,%r11;
+FOUR_VALUE:
+ ld.global.b16 %h,[%d0]; cvt.f32.f16 %f0,%h;
+ ld.global.b16 %h,[%d0+2]; cvt.f32.f16 %f1,%h;
+ cvt.rn.f32.u32 %f2,%r7; cvt.rn.f32.u32 %f3,%r8; cvt.rn.f32.u32 %f4,%r10;
+ mul.f32 %f0,%f0,%f2; mul.f32 %f0,%f0,%f4; mul.f32 %f1,%f1,%f3;
+ sub.f32 %result,%f0,%f1; ret;
+
+SIX:
+ // Q6_K: two 128-element halves, four 32-element groups per half.
+ shr.u32 %r3,%r1,7; and.b32 %r4,%r1,127;
+ shr.u32 %r5,%r4,5; and.b32 %r6,%r4,31;
+ shl.b32 %r7,%r3,6; and.b32 %r8,%r5,1; shl.b32 %r8,%r8,5;
+ add.u32 %r7,%r7,%r8; add.u32 %r7,%r7,%r6;
+ cvt.u64.u32 %d1,%r7; add.u64 %d1,%d0,%d1; ld.global.u8 %r9,[%d1];
+ shr.u32 %r10,%r5,1; shl.b32 %r10,%r10,2; shr.u32 %r9,%r9,%r10; and.b32 %r9,%r9,15;
+ shl.b32 %r7,%r3,5; add.u32 %r7,%r7,%r6; add.u32 %r7,%r7,128;
+ cvt.u64.u32 %d1,%r7; add.u64 %d1,%d0,%d1; ld.global.u8 %r10,[%d1];
+ shl.b32 %r11,%r5,1; shr.u32 %r10,%r10,%r11; and.b32 %r10,%r10,3;
+ shl.b32 %r10,%r10,4; or.b32 %r9,%r9,%r10; sub.s32 %r9,%r9,32;
+ shl.b32 %r7,%r3,3; shl.b32 %r8,%r5,1; add.u32 %r7,%r7,%r8;
+ shr.u32 %r8,%r6,4; add.u32 %r7,%r7,%r8; add.u32 %r7,%r7,192;
+ cvt.u64.u32 %d1,%r7; add.u64 %d1,%d0,%d1; ld.global.s8 %r10,[%d1];
+ ld.global.b16 %h,[%d0+208]; cvt.f32.f16 %f0,%h;
+ cvt.rn.f32.s32 %f1,%r10; cvt.rn.f32.s32 %f2,%r9;
+ mul.f32 %f0,%f0,%f1; mul.f32 %result,%f0,%f2; ret;
+}
+
+.visible .entry dequant_k_rows(
+ .param .u64 p_x, .param .u64 p_y, .param .u32 p_type,
+ .param .u32 p_bb, .param .u32 p_cols, .param .u32 p_n
+) {
+ .reg .pred %p; .reg .b32 %r<12>; .reg .b64 %d<8>; .reg .b16 %h; .reg .f32 %f0;
+ ld.param.u64 %d0,[p_x]; ld.param.u64 %d1,[p_y]; ld.param.u32 %r0,[p_type];
+ ld.param.u32 %r1,[p_bb]; ld.param.u32 %r2,[p_cols]; ld.param.u32 %r3,[p_n];
+ mov.u32 %r4,%ctaid.x; mov.u32 %r5,%ntid.x; mov.u32 %r6,%tid.x; mad.lo.u32 %r4,%r4,%r5,%r6;
+ setp.ge.u32 %p,%r4,%r3; @%p bra DONE;
+ div.u32 %r5,%r4,%r2; rem.u32 %r6,%r4,%r2;
+ shr.u32 %r7,%r2,8; mul.lo.u32 %r7,%r7,%r1; mul.wide.u32 %d2,%r5,%r7; add.u64 %d2,%d0,%d2;
+ call.uni (%f0),load_kquant,(%d2,%r0,%r6);
+ cvt.rn.f16.f32 %h,%f0; mul.wide.u32 %d3,%r4,2; add.u64 %d3,%d1,%d3; st.global.b16 [%d3],%h;
+DONE: ret;
+}
+
+.visible .entry gather_k(
+ .param .u64 p_x, .param .u64 p_ids, .param .u64 p_y,
+ .param .u32 p_cols, .param .u32 p_n, .param .u32 p_type, .param .u32 p_bb
+) {
+ .reg .pred %p; .reg .b32 %r<14>; .reg .b64 %d<8>; .reg .b16 %h; .reg .f32 %f0;
+ ld.param.u64 %d0,[p_x]; ld.param.u64 %d1,[p_ids]; ld.param.u64 %d2,[p_y];
+ ld.param.u32 %r0,[p_cols]; ld.param.u32 %r1,[p_n]; ld.param.u32 %r2,[p_type]; ld.param.u32 %r3,[p_bb];
+ mov.u32 %r4,%ctaid.x; mov.u32 %r5,%ntid.x; mov.u32 %r6,%tid.x; mad.lo.u32 %r4,%r4,%r5,%r6;
+ setp.ge.u32 %p,%r4,%r1; @%p bra DONE;
+ div.u32 %r5,%r4,%r0; rem.u32 %r6,%r4,%r0;
+ mul.wide.u32 %d3,%r5,4; add.u64 %d3,%d1,%d3; ld.global.u32 %r7,[%d3];
+ shr.u32 %r8,%r0,8; mul.lo.u32 %r8,%r8,%r3; mul.wide.u32 %d4,%r7,%r8; add.u64 %d4,%d0,%d4;
+ call.uni (%f0),load_kquant,(%d4,%r2,%r6);
+ cvt.rn.f16.f32 %h,%f0; mul.wide.u32 %d5,%r4,2; add.u64 %d5,%d2,%d5; st.global.b16 [%d5],%h;
+DONE: ret;
+}
+
+// One warp per row/token; FP16 weight values match prefill GEMM exactly.
+.visible .entry gemv_k(
+ .param .u64 p_w, .param .u64 p_x, .param .u64 p_y,
+ .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_jobs, .param .u32 p_f32,
+ .param .u32 p_type, .param .u32 p_bb
+) {
+ .reg .pred %p; .reg .b32 %r<24>; .reg .b64 %d<12>; .reg .b16 %h; .reg .f32 %f<8>;
+ .reg .pred %qp; .reg .b32 %q<32>; .reg .b64 %qd<8>; .reg .b16 %qh; .reg .f32 %qf<8>;
+ ld.param.u64 %d0,[p_w]; ld.param.u64 %d1,[p_x]; ld.param.u64 %d2,[p_y];
+ ld.param.u32 %r0,[p_rows]; ld.param.u32 %r1,[p_cols]; ld.param.u32 %r2,[p_jobs]; ld.param.u32 %r3,[p_f32];
+ ld.param.u32 %r15,[p_type]; ld.param.u32 %r16,[p_bb];
+ mov.u32 %r4,%ctaid.x; mov.u32 %r5,%tid.x; and.b32 %r6,%r5,31; shr.u32 %r5,%r5,5; mad.lo.u32 %r4,%r4,8,%r5;
+ setp.ge.u32 %p,%r4,%r2; @%p bra DONE;
+ div.u32 %r5,%r4,%r0; rem.u32 %r7,%r4,%r0;
+ shr.u32 %r8,%r1,8; mul.lo.u32 %r8,%r8,%r16; mul.wide.u32 %d3,%r7,%r8; add.u64 %d0,%d0,%d3;
+ mul.wide.u32 %d3,%r5,%r1; shl.b64 %d3,%d3,1; add.u64 %d1,%d1,%d3;
+ mov.u32 %r9,%r6; mov.f32 %f0,0f00000000;
+LOOP:
+ setp.ge.u32 %p,%r9,%r1; @%p bra REDUCE;
+ // Inline the dequantizer in the hot GEMV loop to avoid a device call per weight.
+ shr.u32 %q0,%r9,8; and.b32 %q1,%r9,255;
+ mov.u32 %q2,144;
+ setp.eq.u32 %qp,%r15,13; @%qp mov.u32 %q2,176;
+ setp.eq.u32 %qp,%r15,14; @%qp mov.u32 %q2,210;
+ mul.wide.u32 %qd0,%q0,%q2; add.u64 %qd0,%d0,%qd0;
+ setp.eq.u32 %qp,%r15,14; @%qp bra K_SIX;
+ shr.u32 %q3,%q1,5; and.b32 %q4,%q1,31;
+ add.u64 %qd1,%qd0,4;
+ setp.lt.u32 %qp,%q3,4; @%qp bra K_LOW_SCALE;
+ add.u32 %q5,%q3,4; cvt.u64.u32 %qd2,%q5; add.u64 %qd2,%qd1,%qd2;
+ ld.global.u8 %q6,[%qd2]; and.b32 %q7,%q6,15; shr.u32 %q8,%q6,4;
+ sub.u32 %q5,%q3,4; cvt.u64.u32 %qd2,%q5; add.u64 %qd2,%qd1,%qd2;
+ ld.global.u8 %q6,[%qd2]; shr.u32 %q6,%q6,6; shl.b32 %q6,%q6,4; or.b32 %q7,%q7,%q6;
+ cvt.u64.u32 %qd2,%q3; add.u64 %qd2,%qd1,%qd2;
+ ld.global.u8 %q6,[%qd2]; shr.u32 %q6,%q6,6; shl.b32 %q6,%q6,4; or.b32 %q8,%q8,%q6;
+ bra K_SCALED;
+K_LOW_SCALE:
+ cvt.u64.u32 %qd2,%q3; add.u64 %qd2,%qd1,%qd2;
+ ld.global.u8 %q7,[%qd2]; and.b32 %q7,%q7,63;
+ ld.global.u8 %q8,[%qd2+4]; and.b32 %q8,%q8,63;
+K_SCALED:
+ shr.u32 %q5,%q3,1; shl.b32 %q5,%q5,5; add.u32 %q5,%q5,%q4;
+ mov.u32 %q9,16; setp.eq.u32 %qp,%r15,13; @%qp mov.u32 %q9,48;
+ add.u32 %q5,%q5,%q9; cvt.u64.u32 %qd2,%q5; add.u64 %qd2,%qd0,%qd2;
+ ld.global.u8 %q10,[%qd2]; and.b32 %q11,%q3,1; shl.b32 %q11,%q11,2;
+ shr.u32 %q10,%q10,%q11; and.b32 %q10,%q10,15;
+ setp.ne.u32 %qp,%r15,13; @%qp bra K_FOUR_VALUE;
+ add.u32 %q5,%q4,16; cvt.u64.u32 %qd2,%q5; add.u64 %qd2,%qd0,%qd2;
+ ld.global.u8 %q11,[%qd2]; shr.u32 %q11,%q11,%q3; and.b32 %q11,%q11,1;
+ shl.b32 %q11,%q11,4; or.b32 %q10,%q10,%q11;
+K_FOUR_VALUE:
+ ld.global.b16 %qh,[%qd0]; cvt.f32.f16 %qf0,%qh;
+ ld.global.b16 %qh,[%qd0+2]; cvt.f32.f16 %qf1,%qh;
+ cvt.rn.f32.u32 %qf2,%q7; cvt.rn.f32.u32 %qf3,%q8; cvt.rn.f32.u32 %qf4,%q10;
+ mul.f32 %qf0,%qf0,%qf2; mul.f32 %qf0,%qf0,%qf4; mul.f32 %qf1,%qf1,%qf3;
+ sub.f32 %f1,%qf0,%qf1; bra K_VALUE_READY;
+K_SIX:
+ shr.u32 %q3,%q1,7; and.b32 %q4,%q1,127;
+ shr.u32 %q5,%q4,5; and.b32 %q6,%q4,31;
+ shl.b32 %q7,%q3,6; and.b32 %q8,%q5,1; shl.b32 %q8,%q8,5;
+ add.u32 %q7,%q7,%q8; add.u32 %q7,%q7,%q6;
+ cvt.u64.u32 %qd1,%q7; add.u64 %qd1,%qd0,%qd1; ld.global.u8 %q9,[%qd1];
+ shr.u32 %q10,%q5,1; shl.b32 %q10,%q10,2; shr.u32 %q9,%q9,%q10; and.b32 %q9,%q9,15;
+ shl.b32 %q7,%q3,5; add.u32 %q7,%q7,%q6; add.u32 %q7,%q7,128;
+ cvt.u64.u32 %qd1,%q7; add.u64 %qd1,%qd0,%qd1; ld.global.u8 %q10,[%qd1];
+ shl.b32 %q11,%q5,1; shr.u32 %q10,%q10,%q11; and.b32 %q10,%q10,3;
+ shl.b32 %q10,%q10,4; or.b32 %q9,%q9,%q10; sub.s32 %q9,%q9,32;
+ shl.b32 %q7,%q3,3; shl.b32 %q8,%q5,1; add.u32 %q7,%q7,%q8;
+ shr.u32 %q8,%q6,4; add.u32 %q7,%q7,%q8; add.u32 %q7,%q7,192;
+ cvt.u64.u32 %qd1,%q7; add.u64 %qd1,%qd0,%qd1; ld.global.s8 %q10,[%qd1];
+ ld.global.b16 %qh,[%qd0+208]; cvt.f32.f16 %qf0,%qh;
+ cvt.rn.f32.s32 %qf1,%q10; cvt.rn.f32.s32 %qf2,%q9;
+ mul.f32 %qf0,%qf0,%qf1; mul.f32 %f1,%qf0,%qf2;
+K_VALUE_READY:
+ cvt.rn.f16.f32 %h,%f1; cvt.f32.f16 %f1,%h;
+ mul.wide.u32 %d4,%r9,2; add.u64 %d4,%d1,%d4; ld.global.b16 %h,[%d4]; cvt.f32.f16 %f2,%h;
+ fma.rn.f32 %f0,%f1,%f2,%f0; add.u32 %r9,%r9,32; bra LOOP;
+REDUCE:
+ mov.u32 %r12,16;
+SHUFFLE:
+ mov.b32 %r13,%f0; shfl.sync.bfly.b32 %r14,%r13,%r12,31,-1; mov.b32 %f3,%r14;
+ add.f32 %f0,%f0,%f3; shr.u32 %r12,%r12,1; setp.ne.u32 %p,%r12,0; @%p bra SHUFFLE;
+ setp.ne.u32 %p,%r6,0; @%p bra DONE;
+ setp.ne.u32 %p,%r3,0; @%p bra FLOAT_OUT;
+ mul.wide.u32 %d4,%r4,2; add.u64 %d4,%d2,%d4; cvt.rn.f16.f32 %h,%f0; st.global.b16 [%d4],%h; bra DONE;
+FLOAT_OUT:
+ mul.wide.u32 %d4,%r4,4; add.u64 %d4,%d2,%d4; st.global.f32 [%d4],%f0;
+DONE: ret;
+}

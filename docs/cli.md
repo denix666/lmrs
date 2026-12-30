@@ -1,0 +1,37 @@
+# CLI reference
+
+[Documentation](README.md)
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `lmrs [server options]` | Start with saved settings, or run first-time hardware/model selection. |
+| `lmrs detect [--ctx-size N] [--slots N]` | Detect CPU/RAM/GPU, measure memory bandwidth, show recommended models. |
+| `lmrs models [--ctx-size N] [--slots N]` | List catalog models with parameter count, quantization, disk/RAM requirements, estimated decode speed, download status, catalog context, license and description. |
+| `lmrs pull <model-id>` | Download a catalog model into the models directory. |
+| `lmrs run <model-id>` | Select a model, download if missing, save settings and start the server. |
+| `lmrs serve [server options]` | Same first-run/saved-settings workflow as the default command. |
+| `lmrs bench [--model <id-or-path>] [--tokens N] [--prompt-tokens N] [--threads N] [--backend cpu\|cuda\|auto] [--gpu-device N]` | Measure prefill and decode throughput and print generated text. |
+| `lmrs inspect <id-or-path>` | Dump GGUF metadata, tensor count and tokenizer info. |
+| `lmrs tokenize <id-or-path> --text "..."` | Show token ids/pieces for a prompt and verify round-trip decoding. |
+
+`threads=0` (the default) uses all logical CPUs. On SMT machines this improves
+bandwidth-bound decode throughput.
+
+## Server options
+
+Server options: `--model <id-or-path>`, `--host`, `--port`, `--ctx-size`,
+`--slots`, `--threads`, `--backend auto|cpu|cuda`, `--gpu-device`, `--gpu-devices`,
+`--gpu-split auto|layer|tensor|expert`, `--thinking`, and `--no-thinking`.
+Use `--select-model` with the default command or `serve` to choose another model
+interactively. `--thinking` and `--no-thinking` are mutually exclusive; omitting
+both preserves the saved thinking setting.
+
+Put subcommand options after the subcommand, for example `lmrs serve --port 9090`.
+
+- [First launch and model/backend selection](getting-started.md)
+- [Configuration and long-context options](configuration.md)
+- [CUDA memory and slots](cuda.md)
+- [Multi-GPU options](multi-gpu.md)
+- [Benchmarking and diagnostic variables](performance.md)

@@ -1,0 +1,29 @@
+# Documentation
+
+[Project overview](../README.md)
+
+## User guides
+
+| Topic | Contents |
+| --- | --- |
+| [Getting started](getting-started.md) | Requirements, builds, first launch, model selection and upgrading from 0.1.x. |
+| [CLI reference](cli.md) | Commands and server options. |
+| [Configuration](configuration.md) | Saved settings, context capacity, RoPE, KV formats and memory planning. |
+| [systemd service](systemd.md) | Installation, service management, logs and startup at boot. |
+| [CUDA](cuda.md) | GPU selection, weight storage, KV offload and concurrent slots. |
+| [Multi-GPU](multi-gpu.md) | Layer/tensor/expert placement, transport and hardware acceptance. |
+| [HTTP API](api.md) | Endpoints, request examples, streaming, thinking, tools and prefix caching. |
+| [Client integration](clients.md) | OpenAI-compatible clients, OpenCode, Magpie and context-limit troubleshooting. |
+
+## Development and measurements
+
+| Topic | Contents |
+| --- | --- |
+| [Performance](performance.md) | Benchmarking, profiling and historical CPU/T4 measurements. |
+| [Architecture](architecture.md) | Engine design, source map, supported features and implementation limits. |
+| [Project review](project-review.md) | Historical cleanup report and prioritized follow-up work. |
+
+Build, test and script commands assume the repository root as the working
+directory. Examples using `lmrs` assume the executable is on `PATH`; otherwise
+use `./target/release/lmrs`. Generic API examples use the default port `8080`;
+use the address and port from your running server's configuration.

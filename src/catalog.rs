@@ -1,0 +1,436 @@
+/// Curated catalog of models supported by the built-in inference engine.
+///
+/// Qwen3, Qwen3.5 dense hybrid and Qwen3.6 hybrid MoE text models. The catalog is
+/// embedded in the binary; every entry was verified to exist on Hugging Face
+/// with the listed size.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub repo: &'static str,
+    pub filename: &'static str,
+    pub quant: &'static str,
+    pub size_bytes: u64,
+    pub params_b: f32,
+    /// Transformer blocks (for KV cache sizing).
+    pub n_layers: usize,
+    pub recurrent_layers: usize,
+    /// One copy of per-slot recurrent state, excluding checkpoints and KV.
+    pub recurrent_state_bytes: u64,
+    pub cpu_only: bool,
+    /// KV heads (GQA) and per-head dimension.
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub context: u32,
+    pub license: &'static str,
+    pub description: &'static str,
+}
+
+impl ModelSpec {
+    pub fn recurrent_bytes(&self, _cuda: bool) -> u64 {
+        // Both backends keep turn-boundary and exact-repeat snapshots.
+        self.recurrent_state_bytes * 3
+    }
+}
+
+pub const CATALOG: &[ModelSpec] = &[
+    ModelSpec {
+        id: "qwen3-0.6b-q8_0",
+        name: "Qwen3 0.6B Instruct (Q8_0)",
+        repo: "Qwen/Qwen3-0.6B-GGUF",
+        filename: "Qwen3-0.6B-Q8_0.gguf",
+        quant: "Q8_0",
+        size_bytes: 639_446_688,
+        params_b: 0.6,
+        n_layers: 28,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 8,
+        head_dim: 128,
+        context: 40960,
+        license: "Apache-2.0",
+        description: "Tiny, fastest option for drafting, simple chat and low-RAM machines",
+    },
+    ModelSpec {
+        id: "qwen3-1.7b-q8_0",
+        name: "Qwen3 1.7B Instruct (Q8_0)",
+        repo: "Qwen/Qwen3-1.7B-GGUF",
+        filename: "Qwen3-1.7B-Q8_0.gguf",
+        quant: "Q8_0",
+        size_bytes: 1_834_426_016,
+        params_b: 1.7,
+        n_layers: 28,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 8,
+        head_dim: 128,
+        context: 40960,
+        license: "Apache-2.0",
+        description: "Lightweight assistant, good speed on CPU",
+    },
+    ModelSpec {
+        id: "qwen3-4b-q4_k_m",
+        name: "Qwen3 4B Instruct (Q4_K_M)",
+        repo: "Qwen/Qwen3-4B-GGUF",
+        filename: "Qwen3-4B-Q4_K_M.gguf",
+        quant: "Q4_K_M",
+        size_bytes: 2_497_280_256,
+        params_b: 4.0,
+        n_layers: 36,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 8,
+        head_dim: 128,
+        context: 40960,
+        license: "Apache-2.0",
+        description: "Best balance for this class of hardware: strong tool use at high speed",
+    },
+    ModelSpec {
+        id: "qwen3-4b-q8_0",
+        name: "Qwen3 4B Instruct (Q8_0)",
+        repo: "Qwen/Qwen3-4B-GGUF",
+        filename: "Qwen3-4B-Q8_0.gguf",
+        quant: "Q8_0",
+        size_bytes: 4_280_404_704,
+        params_b: 4.0,
+        n_layers: 36,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 8,
+        head_dim: 128,
+        context: 40960,
+        license: "Apache-2.0",
+        description: "Higher-fidelity 4B, about 1.7x slower than Q4_K_M",
+    },
+    ModelSpec {
+        id: "qwen3-8b-q4_k_m",
+        name: "Qwen3 8B Instruct (Q4_K_M)",
+        repo: "Qwen/Qwen3-8B-GGUF",
+        filename: "Qwen3-8B-Q4_K_M.gguf",
+        quant: "Q4_K_M",
+        size_bytes: 5_027_783_488,
+        params_b: 8.0,
+        n_layers: 36,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 8,
+        head_dim: 128,
+        context: 40960,
+        license: "Apache-2.0",
+        description: "Smarter 8B; needs ~8-10 GB RAM, slower than 15 tok/s on 6-core CPUs",
+    },
+    ModelSpec {
+        id: "qwen3-8b-q8_0",
+        name: "Qwen3 8B Instruct (Q8_0)",
+        repo: "Qwen/Qwen3-8B-GGUF",
+        filename: "Qwen3-8B-Q8_0.gguf",
+        quant: "Q8_0",
+        size_bytes: 8_709_518_112,
+        params_b: 8.0,
+        n_layers: 36,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 8,
+        head_dim: 128,
+        context: 40960,
+        license: "Apache-2.0",
+        description: "8B at near-lossless precision; fast RAM and many CPU cores recommended",
+    },
+    ModelSpec {
+        id: "qwen3-14b-q4_k_m",
+        name: "Qwen3 14B Instruct (Q4_K_M)",
+        repo: "Qwen/Qwen3-14B-GGUF",
+        filename: "Qwen3-14B-Q4_K_M.gguf",
+        quant: "Q4_K_M",
+        size_bytes: 9_001_752_960,
+        params_b: 14.0,
+        n_layers: 40,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 8,
+        head_dim: 128,
+        context: 40960,
+        license: "Apache-2.0",
+        description: "14B quality for machines with >= 16 GB RAM and fast memory bandwidth",
+    },
+    ModelSpec {
+        id: "qwen3-32b-q4_k_m",
+        name: "Qwen3 32B Instruct (Q4_K_M)",
+        repo: "Qwen/Qwen3-32B-GGUF",
+        filename: "Qwen3-32B-Q4_K_M.gguf",
+        quant: "Q4_K_M",
+        size_bytes: 19_762_149_024,
+        params_b: 32.0,
+        n_layers: 64,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 8,
+        head_dim: 128,
+        context: 40960,
+        license: "Apache-2.0",
+        description: "32B dense; ~24 GB RAM with 2 slots at 4k context, slow on laptop CPUs",
+    },
+    ModelSpec {
+        id: "qwen3.5-2b-q4_k_m",
+        name: "Qwen3.5 2B (Q4_K_M)",
+        repo: "unsloth/Qwen3.5-2B-GGUF",
+        filename: "Qwen3.5-2B-Q4_K_M.gguf",
+        quant: "Q4_K_M",
+        size_bytes: 1_280_835_840,
+        params_b: 2.0,
+        n_layers: 24,
+        recurrent_layers: 18,
+        recurrent_state_bytes: 18 * (16 * 128 * 128 + 6144 * 3) * 4,
+        cpu_only: false,
+        n_kv_heads: 2,
+        head_dim: 256,
+        context: 262144,
+        license: "Apache-2.0",
+        description: "CPU/CUDA text/tools; dense hybrid DeltaNet with compact attention KV",
+    },
+    ModelSpec {
+        id: "qwen3.6-35b-a3b-q8_0",
+        name: "Qwen3.6 35B-A3B (Q8_0)",
+        repo: "ggml-org/Qwen3.6-35B-A3B-GGUF",
+        filename: "Qwen3.6-35B-A3B-Q8_0.gguf",
+        quant: "Q8_0",
+        size_bytes: 36_903_139_616,
+        params_b: 34.66,
+        n_layers: 40,
+        recurrent_layers: 30,
+        recurrent_state_bytes: 30 * (32 * 128 * 128 + 8192 * 3) * 4,
+        cpu_only: false,
+        n_kv_heads: 2,
+        head_dim: 256,
+        context: 262144,
+        license: "Apache-2.0",
+        description: "Hybrid MoE, 8 routed experts + shared expert; experimental text/tools support",
+    },
+    ModelSpec {
+        id: "qwen3.6-35b-a3b-q4_k_m",
+        name: "Qwen3.6 35B-A3B (Q4_K_M)",
+        repo: "ggml-org/Qwen3.6-35B-A3B-GGUF",
+        filename: "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+        quant: "Q4_K_M",
+        size_bytes: 20_542_732_576,
+        params_b: 34.66,
+        n_layers: 40,
+        recurrent_layers: 30,
+        recurrent_state_bytes: 30 * (32 * 128 * 128 + 8192 * 3) * 4,
+        cpu_only: false,
+        n_kv_heads: 2,
+        head_dim: 256,
+        context: 262144,
+        license: "Apache-2.0",
+        description: "Hybrid MoE; compact CPU weights, CUDA expands Q4/Q6 matrices to FP16",
+    },
+];
+
+pub fn find_model(query: &str) -> Option<&'static ModelSpec> {
+    CATALOG
+        .iter()
+        .find(|m| m.id == query || m.filename == query || m.name == query)
+}
+
+/// KV cache bytes per slot with f32 K and V (current engine layout).
+pub fn kv_bytes_per_slot(spec: &ModelSpec, ctx_size: usize) -> u64 {
+    (spec.n_layers-spec.recurrent_layers) as u64
+        * spec.n_kv_heads as u64
+        * spec.head_dim as u64
+        * ctx_size as u64
+        * 2 // K and V
+        * 4 // f32 elements
+}
+
+/// Estimated resident memory: weights + KV caches + runtime overhead.
+pub fn required_ram_bytes(spec: &ModelSpec, ctx_size: usize, slots: usize) -> u64 {
+    const OVERHEAD: u64 = 512 * 1024 * 1024;
+    spec.size_bytes
+        + (kv_bytes_per_slot(spec, ctx_size) + spec.recurrent_bytes(false)) * slots as u64
+        + OVERHEAD
+}
+
+/// Conservative menu estimate; exact tensor-based planning runs after loading
+/// metadata. Context capacity is never capped to the GGUF default here.
+pub fn estimate_with_options(
+    spec: &ModelSpec,
+    ctx: usize,
+    slots: usize,
+    o: &crate::options::ContextOptions,
+    gpu_free: Option<u64>,
+) -> (u64, u64) {
+    use crate::options::{GpuWeightType, KvType};
+    let cuda = gpu_free.is_some();
+    let kind = o.kv_cache_type.resolved(cuda);
+    let row = kind.row_bytes(spec.head_dim).unwrap_or(usize::MAX) as u64;
+    let layer = (slots as u64)
+        .saturating_mul(spec.n_kv_heads as u64)
+        .saturating_mul(ctx as u64)
+        .saturating_mul(row)
+        .saturating_mul(2);
+    let kv_layers = (spec.n_layers - spec.recurrent_layers) as u64;
+    let kv = layer.saturating_mul(kv_layers);
+    let overhead = 1024 * 1024 * 1024u64;
+    let recurrent = spec.recurrent_bytes(cuda).saturating_mul(slots as u64);
+    if let Some(free) = gpu_free {
+        if kind == KvType::F32 || spec.cpu_only {
+            return (u64::MAX, u64::MAX);
+        }
+        let cap = o
+            .gpu_memory_mib
+            .map(|m| (m as u64).saturating_mul(1024 * 1024).min(free))
+            .unwrap_or(free);
+        let weights = if matches!(
+            o.gpu_weight_type,
+            GpuWeightType::Auto | GpuWeightType::Native
+        ) || (spec.quant == "Q8_0" && o.gpu_weight_type != GpuWeightType::F16)
+        {
+            spec.size_bytes
+        } else {
+            (spec.params_b as f64 * 2e9) as u64
+        };
+        let base = weights.saturating_add(overhead).saturating_add(recurrent);
+        if base > cap {
+            return (u64::MAX, u64::MAX);
+        }
+        let resident = if o.ram_offload {
+            ((cap - base) / layer.max(1)).min(kv_layers)
+        } else {
+            kv_layers
+        };
+        (
+            base.saturating_add(layer.saturating_mul(resident)),
+            spec.size_bytes
+                .min(512 * 1024 * 1024)
+                .saturating_add(layer.saturating_mul(kv_layers - resident))
+                .saturating_add(overhead),
+        )
+    } else {
+        (
+            0,
+            spec.size_bytes
+                .saturating_add(kv)
+                .saturating_add(recurrent)
+                .saturating_add(overhead),
+        )
+    }
+}
+
+/// Approximate menu estimate for a selected set of CUDA devices.
+pub fn estimate_on_devices(
+    spec: &ModelSpec,
+    ctx: usize,
+    slots: usize,
+    o: &crate::options::ContextOptions,
+    devices: &[crate::backend::GpuInfo],
+) -> (u64, u64) {
+    if devices.is_empty() {
+        return estimate_with_options(spec, ctx, slots, o, None);
+    }
+    if devices.len() == 1 {
+        let mut options = o.clone();
+        options.gpu_memory_mib = o
+            .gpu_memory_mib_per_device
+            .first()
+            .copied()
+            .or(o.gpu_memory_mib);
+        return estimate_with_options(
+            spec,
+            ctx,
+            slots,
+            &options,
+            Some(devices[0].free_bytes as u64),
+        );
+    }
+    let budget = devices
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            o.gpu_memory_mib_per_device
+                .get(i)
+                .copied()
+                .or(o.gpu_memory_mib)
+                .map(|m| {
+                    (m as u64)
+                        .saturating_mul(1024 * 1024)
+                        .min(d.free_bytes as u64)
+                })
+                .unwrap_or(d.free_bytes as u64)
+        })
+        .fold(0u64, u64::saturating_add);
+    // Menu-only aggregate estimate. The tensor-based planner checks each GPU
+    // separately, including endpoints and contiguous layer placement, at load.
+    let overhead = (devices.len() as u64 - 1).saturating_mul(1024 * 1024 * 1024);
+    let mut options = o.clone();
+    options.gpu_memory_mib = None;
+    let (gpu, ram) = estimate_with_options(
+        spec,
+        ctx,
+        slots,
+        &options,
+        Some(budget.saturating_sub(overhead)),
+    );
+    (gpu.saturating_add(overhead), ram.saturating_add(overhead))
+}
+
+/// Prefer fast CPU models that fit currently available RAM, including KV.
+pub fn recommendations(
+    hw: &crate::hardware::Hardware,
+    ctx_size: usize,
+    slots: usize,
+) -> Vec<&'static ModelSpec> {
+    let limit = (hw.mem_available_bytes as f64 * 0.90) as u64;
+    let mut fits: Vec<&'static ModelSpec> = CATALOG
+        .iter()
+        .filter(|m| required_ram_bytes(m, ctx_size, slots) <= limit)
+        .collect();
+    fits.sort_by_key(|m| m.size_bytes);
+    fits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommendations_use_available_memory_and_include_kv() {
+        let mut hw = crate::hardware::Hardware::detect();
+        hw.mem_total_bytes = 64 * 1024 * 1024 * 1024;
+        hw.mem_available_bytes = 1536 * 1024 * 1024;
+        let models = recommendations(&hw, 64, 1);
+        assert_eq!(
+            models.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec!["qwen3-0.6b-q8_0"]
+        );
+        assert!(recommendations(&hw, 16384, 2).is_empty());
+        let model = &CATALOG[0];
+        assert!(
+            kv_bytes_per_slot(model, 524288) > kv_bytes_per_slot(model, model.context as usize)
+        );
+    }
+
+    #[test]
+    fn dense_hybrid_catalog_accounts_for_recurrent_state_and_cpu_support() {
+        let model = find_model("qwen3.5-2b-q4_k_m").unwrap();
+        assert_eq!(kv_bytes_per_slot(model, 8192), 192 * 1024 * 1024);
+        assert_eq!(model.recurrent_bytes(false), 60_604_416);
+        assert_eq!(model.recurrent_bytes(true), 60_604_416);
+        let options = crate::options::ContextOptions::default();
+        let (_, ram) = estimate_with_options(model, 8192, 2, &options, None);
+        assert_eq!(
+            ram,
+            model.size_bytes
+                + 2 * (192 * 1024 * 1024 + model.recurrent_bytes(false))
+                + 1024 * 1024 * 1024
+        );
+        assert!(estimate_with_options(model, 8192, 1, &options, Some(16 << 30)).0 < 16 << 30);
+    }
+}

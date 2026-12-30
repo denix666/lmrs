@@ -1,0 +1,187 @@
+// Hybrid-model kernels appended to cuda_kernels.ptx in the same PTX module.
+.visible .entry scatter_matrix_rows(
+ .param .u64 p_x,.param .u64 p_y,.param .u32 p_part,.param .u32 p_width,.param .u32 p_offset,.param .u32 p_n
+) {
+ .reg .pred %p;.reg .b32 %r<10>;.reg .b64 %d<6>;.reg .b16 %h;
+ ld.param.u64 %d0,[p_x];ld.param.u64 %d1,[p_y];ld.param.u32 %r0,[p_part];ld.param.u32 %r1,[p_width];ld.param.u32 %r2,[p_offset];ld.param.u32 %r3,[p_n];
+ mov.u32 %r4,%ctaid.x;mov.u32 %r5,%ntid.x;mov.u32 %r6,%tid.x;mad.lo.u32 %r4,%r4,%r5,%r6;setp.ge.u32 %p,%r4,%r3;@%p bra DONE;
+ div.u32 %r5,%r4,%r0;rem.u32 %r6,%r4,%r0;add.u32 %r6,%r6,%r2;mad.lo.u32 %r5,%r5,%r1,%r6;
+ mul.wide.u32 %d2,%r4,2;add.u64 %d0,%d0,%d2;ld.global.b16 %h,[%d0];mul.wide.u32 %d2,%r5,2;add.u64 %d1,%d1,%d2;st.global.b16 [%d1],%h;
+DONE:ret;
+}
+
+.visible .entry split_query_gate(
+ .param .u64 p_x,.param .u64 p_q,.param .u64 p_g,.param .u32 p_hd,.param .u32 p_width,.param .u32 p_n
+) {
+ .reg .pred %p; .reg .b32 %r<12>; .reg .b64 %d<8>; .reg .b16 %h;
+ ld.param.u64 %d0,[p_x]; ld.param.u64 %d1,[p_q]; ld.param.u64 %d2,[p_g];
+ ld.param.u32 %r0,[p_hd]; ld.param.u32 %r1,[p_width]; ld.param.u32 %r2,[p_n];
+ mov.u32 %r3,%ctaid.x;mov.u32 %r4,%ntid.x;mov.u32 %r5,%tid.x;mad.lo.u32 %r3,%r3,%r4,%r5;
+ setp.ge.u32 %p,%r3,%r2;@%p bra DONE;
+ div.u32 %r4,%r3,%r0;rem.u32 %r5,%r3,%r0;mul.lo.u32 %r6,%r0,2;mad.lo.u32 %r4,%r4,%r6,%r5;
+ mul.wide.u32 %d3,%r4,2;add.u64 %d3,%d0,%d3;ld.global.b16 %h,[%d3];
+ mul.wide.u32 %d4,%r3,2;add.u64 %d1,%d1,%d4;st.global.b16 [%d1],%h;
+ mul.wide.u32 %d5,%r0,2;add.u64 %d3,%d3,%d5;ld.global.b16 %h,[%d3];add.u64 %d2,%d2,%d4;st.global.b16 [%d2],%h;
+DONE:ret;
+}
+
+.visible .entry sigmoid_mul(.param .u64 p_x,.param .u64 p_gate,.param .u32 p_n) {
+ .reg .pred %p;.reg .b32 %r<5>;.reg .b64 %d<4>;.reg .b16 %h;.reg .f32 %f0,%f1;
+ ld.param.u64 %d0,[p_x];ld.param.u64 %d1,[p_gate];ld.param.u32 %r0,[p_n];
+ mov.u32 %r1,%ctaid.x;mov.u32 %r2,%ntid.x;mov.u32 %r3,%tid.x;mad.lo.u32 %r1,%r1,%r2,%r3;
+ setp.ge.u32 %p,%r1,%r0;@%p bra DONE;
+ mul.wide.u32 %d2,%r1,2;add.u64 %d0,%d0,%d2;add.u64 %d1,%d1,%d2;
+ ld.global.b16 %h,[%d1];cvt.f32.f16 %f0,%h;neg.f32 %f0,%f0;mul.f32 %f0,%f0,0f3FB8AA3B;ex2.approx.ftz.f32 %f0,%f0;add.f32 %f0,%f0,0f3F800000;
+ ld.global.b16 %h,[%d0];cvt.f32.f16 %f1,%h;div.rn.f32 %f1,%f1,%f0;cvt.rn.f16.f32 %h,%f1;st.global.b16 [%d0],%h;
+DONE:ret;
+}
+
+// Each selected token appears at most once in this expert's batch.
+.visible .entry moe_scatter_add(
+ .param .u64 p_x,.param .u64 p_ids,.param .u64 p_weights,.param .u64 p_acc,.param .u32 p_width,.param .u32 p_n
+) {
+ .reg .pred %p;.reg .b32 %r<10>;.reg .b64 %d<10>;.reg .b16 %h;.reg .f32 %f<4>;
+ ld.param.u64 %d0,[p_x];ld.param.u64 %d1,[p_ids];ld.param.u64 %d2,[p_weights];ld.param.u64 %d3,[p_acc];
+ ld.param.u32 %r0,[p_width];ld.param.u32 %r1,[p_n];
+ mov.u32 %r2,%ctaid.x;mov.u32 %r3,%ntid.x;mov.u32 %r4,%tid.x;mad.lo.u32 %r2,%r2,%r3,%r4;
+ setp.ge.u32 %p,%r2,%r1;@%p bra DONE;
+ div.u32 %r3,%r2,%r0;rem.u32 %r4,%r2,%r0;mul.wide.u32 %d4,%r3,4;
+ add.u64 %d5,%d1,%d4;ld.global.u32 %r5,[%d5];add.u64 %d5,%d2,%d4;ld.global.f32 %f0,[%d5];
+ mul.wide.u32 %d4,%r2,2;add.u64 %d0,%d0,%d4;ld.global.b16 %h,[%d0];cvt.f32.f16 %f1,%h;
+ mad.lo.u32 %r5,%r5,%r0,%r4;mul.wide.u32 %d4,%r5,4;add.u64 %d3,%d3,%d4;ld.global.f32 %f2,[%d3];
+ fma.rn.f32 %f2,%f0,%f1,%f2;st.global.f32 [%d3],%f2;
+DONE:ret;
+}
+
+.visible .entry moe_finish(
+ .param .u64 p_acc,.param .u64 p_shared,.param .u64 p_gate,.param .u64 p_out,.param .u32 p_width,.param .u32 p_n
+) {
+ .reg .pred %p;.reg .b32 %r<7>;.reg .b64 %d<9>;.reg .b16 %h;.reg .f32 %f<4>;
+ ld.param.u64 %d0,[p_acc];ld.param.u64 %d1,[p_shared];ld.param.u64 %d2,[p_gate];ld.param.u64 %d3,[p_out];
+ ld.param.u32 %r0,[p_width];ld.param.u32 %r1,[p_n];
+ mov.u32 %r2,%ctaid.x;mov.u32 %r3,%ntid.x;mov.u32 %r4,%tid.x;mad.lo.u32 %r2,%r2,%r3,%r4;
+ setp.ge.u32 %p,%r2,%r1;@%p bra DONE;
+ div.u32 %r3,%r2,%r0;mul.wide.u32 %d4,%r3,2;add.u64 %d2,%d2,%d4;ld.global.b16 %h,[%d2];cvt.f32.f16 %f0,%h;
+ neg.f32 %f0,%f0;mul.f32 %f0,%f0,0f3FB8AA3B;ex2.approx.ftz.f32 %f0,%f0;add.f32 %f0,%f0,0f3F800000;
+ mul.wide.u32 %d4,%r2,2;add.u64 %d1,%d1,%d4;add.u64 %d3,%d3,%d4;ld.global.b16 %h,[%d1];cvt.f32.f16 %f1,%h;div.rn.f32 %f1,%f1,%f0;
+ mul.wide.u32 %d4,%r2,4;add.u64 %d0,%d0,%d4;ld.global.f32 %f2,[%d0];add.f32 %f1,%f1,%f2;cvt.rn.f16.f32 %h,%f1;st.global.b16 [%d3],%h;
+DONE:ret;
+}
+
+// One thread per channel; positions within a sequence are processed in order.
+.visible .entry delta_conv(
+ .param .u64 p_x,.param .u64 p_history,.param .u64 p_weight,.param .u64 p_y,
+ .param .u32 p_width,.param .u32 p_kernel,.param .u32 p_begin,.param .u32 p_count,.param .u32 p_slot
+) {
+ .reg .pred %p;.reg .b32 %r<20>;.reg .b64 %d<14>;.reg .b16 %h;.reg .f32 %f<6>;
+ ld.param.u64 %d0,[p_x];ld.param.u64 %d1,[p_history];ld.param.u64 %d2,[p_weight];ld.param.u64 %d3,[p_y];
+ ld.param.u32 %r0,[p_width];ld.param.u32 %r1,[p_kernel];ld.param.u32 %r2,[p_begin];ld.param.u32 %r3,[p_count];ld.param.u32 %r4,[p_slot];
+ mov.u32 %r5,%ctaid.x;mov.u32 %r6,%ntid.x;mov.u32 %r7,%tid.x;mad.lo.u32 %r5,%r5,%r6,%r7;
+ setp.ge.u32 %p,%r5,%r0;@%p bra DONE;sub.u32 %r6,%r1,1;
+ mul.wide.u32 %d4,%r4,%r0;cvt.u64.u32 %d5,%r5;add.u64 %d4,%d4,%d5;cvt.u64.u32 %d5,%r6;mul.lo.u64 %d4,%d4,%d5;shl.b64 %d4,%d4,2;add.u64 %d1,%d1,%d4;
+ mul.wide.u32 %d4,%r5,%r1;shl.b64 %d4,%d4,2;add.u64 %d2,%d2,%d4;mov.u32 %r7,0;
+TOKEN:
+ setp.ge.u32 %p,%r7,%r3;@%p bra DONE;
+ add.u32 %r8,%r2,%r7;mad.lo.u32 %r8,%r8,%r0,%r5;mul.wide.u32 %d4,%r8,2;add.u64 %d5,%d0,%d4;ld.global.b16 %h,[%d5];cvt.f32.f16 %f0,%h;
+ mov.u32 %r9,0;mov.f32 %f1,0f00000000;
+CONV:
+ setp.ge.u32 %p,%r9,%r6;@%p bra LAST;
+ mul.wide.u32 %d6,%r9,4;add.u64 %d7,%d1,%d6;add.u64 %d8,%d2,%d6;ld.global.f32 %f2,[%d7];ld.global.f32 %f3,[%d8];fma.rn.f32 %f1,%f2,%f3,%f1;
+ add.u32 %r9,%r9,1;bra CONV;
+LAST:
+ mul.wide.u32 %d6,%r6,4;add.u64 %d7,%d2,%d6;ld.global.f32 %f2,[%d7];fma.rn.f32 %f1,%f0,%f2,%f1;
+ mov.u32 %r9,1;
+SHIFT:
+ setp.ge.u32 %p,%r9,%r6;@%p bra SAVE;
+ mul.wide.u32 %d6,%r9,4;add.u64 %d7,%d1,%d6;ld.global.f32 %f2,[%d7];sub.u64 %d7,%d7,4;st.global.f32 [%d7],%f2;add.u32 %r9,%r9,1;bra SHIFT;
+SAVE:
+ sub.u32 %r9,%r6,1;mul.wide.u32 %d6,%r9,4;add.u64 %d7,%d1,%d6;st.global.f32 [%d7],%f0;
+ neg.f32 %f2,%f1;mul.f32 %f2,%f2,0f3FB8AA3B;ex2.approx.ftz.f32 %f2,%f2;add.f32 %f2,%f2,0f3F800000;div.rn.f32 %f1,%f1,%f2;
+ cvt.rn.f16.f32 %h,%f1;add.u64 %d5,%d3,%d4;st.global.b16 [%d5],%h;add.u32 %r7,%r7,1;bra TOKEN;
+DONE:ret;
+}
+
+// One CTA per value head. FP32 recurrent state, normalized Q/K and gated RMS
+// output. The key/value dimensions must be <= 256; exactly 256 threads/CTA.
+.visible .entry delta_recurrent(
+ .param .u64 p_qkv,.param .u64 p_z,.param .u64 p_alpha,.param .u64 p_beta,
+ .param .u64 p_a,.param .u64 p_bias,.param .u64 p_norm,.param .u64 p_state,.param .u64 p_out,
+ .param .u32 p_vh,.param .u32 p_kh,.param .u32 p_kd,.param .u32 p_vd,
+ .param .u32 p_begin,.param .u32 p_count,.param .u32 p_slot,.param .f32 p_eps
+) {
+ .shared .align 4 .b8 scratch[5152];
+ .reg .pred %p,%valid;.reg .b32 %r<48>;.reg .b64 %d<32>;.reg .b16 %h;.reg .f32 %f<32>;
+ ld.param.u64 %d0,[p_qkv];ld.param.u64 %d1,[p_z];ld.param.u64 %d2,[p_alpha];ld.param.u64 %d3,[p_beta];
+ ld.param.u64 %d4,[p_a];ld.param.u64 %d5,[p_bias];ld.param.u64 %d6,[p_norm];ld.param.u64 %d7,[p_state];ld.param.u64 %d8,[p_out];
+ ld.param.u32 %r0,[p_vh];ld.param.u32 %r1,[p_kh];ld.param.u32 %r2,[p_kd];ld.param.u32 %r3,[p_vd];
+ ld.param.u32 %r4,[p_begin];ld.param.u32 %r5,[p_count];ld.param.u32 %r6,[p_slot];ld.param.f32 %f31,[p_eps];
+ mov.u32 %r7,%ctaid.x;mov.u32 %r8,%tid.x;mov.u32 %r9,0;
+ // qwen35moe GGUF uses tiled V-head order: K head = V head % key_heads.
+ rem.u32 %r11,%r7,%r1;mul.lo.u32 %r13,%r0,%r3;mul.lo.u32 %r14,%r1,%r2;mad.lo.u32 %r12,%r14,2,%r13;
+ mov.u32 %r20,scratch;mul.lo.u32 %r21,%r8,4;add.u32 %r21,%r20,%r21;
+ add.u32 %r22,%r21,1024;add.u32 %r23,%r21,2048;add.u32 %r24,%r21,3072;add.u32 %r25,%r21,4096;
+ mul.wide.u32 %d16,%r6,%r0;cvt.u64.u32 %d17,%r7;add.u64 %d16,%d16,%d17;
+ mul.lo.u32 %r15,%r2,%r3;cvt.u64.u32 %d17,%r15;mul.lo.u64 %d16,%d16,%d17;cvt.u64.u32 %d17,%r8;add.u64 %d16,%d16,%d17;shl.b64 %d16,%d16,2;add.u64 %d16,%d7,%d16;
+TOKEN:
+ setp.ge.u32 %p,%r9,%r5;@%p bra DONE;add.u32 %r10,%r4,%r9;
+ mov.f32 %f0,0f00000000;mov.f32 %f1,0f00000000;
+ setp.lt.u32 %valid,%r8,%r2;@!%valid bra QK_READY;
+ mad.lo.u32 %r15,%r11,%r2,%r8;mad.lo.u32 %r15,%r10,%r12,%r15;mul.wide.u32 %d10,%r15,2;add.u64 %d10,%d0,%d10;
+ ld.global.b16 %h,[%d10];cvt.f32.f16 %f0,%h;mul.wide.u32 %d11,%r14,2;add.u64 %d10,%d10,%d11;ld.global.b16 %h,[%d10];cvt.f32.f16 %f1,%h;
+QK_READY:
+ st.shared.f32 [%r21],%f0;st.shared.f32 [%r22],%f1;mul.f32 %f2,%f0,%f0;mul.f32 %f3,%f1,%f1;
+ st.shared.f32 [%r23],%f2;st.shared.f32 [%r24],%f3;bar.sync 0;mov.u32 %r26,128;
+NORM_REDUCE:
+ setp.ge.u32 %p,%r8,%r26;@%p bra NORM_WAIT;
+ mul.lo.u32 %r27,%r26,4;add.u32 %r28,%r23,%r27;ld.shared.f32 %f2,[%r23];ld.shared.f32 %f3,[%r28];add.f32 %f2,%f2,%f3;st.shared.f32 [%r23],%f2;
+ add.u32 %r28,%r24,%r27;ld.shared.f32 %f2,[%r24];ld.shared.f32 %f3,[%r28];add.f32 %f2,%f2,%f3;st.shared.f32 [%r24],%f2;
+NORM_WAIT:
+ bar.sync 0;shr.u32 %r26,%r26,1;setp.ne.u32 %p,%r26,0;@%p bra NORM_REDUCE;
+ setp.ne.u32 %p,%r8,0;@%p bra SCALAR_WAIT;
+ add.u32 %r27,%r20,2048;ld.shared.f32 %f2,[%r27];add.f32 %f2,%f2,0f358637BD;rsqrt.approx.ftz.f32 %f2,%f2;
+ cvt.rn.f32.u32 %f3,%r2;rsqrt.approx.ftz.f32 %f3,%f3;mul.f32 %f2,%f2,%f3;add.u32 %r27,%r20,5120;st.shared.f32 [%r27],%f2;
+ add.u32 %r27,%r20,3072;ld.shared.f32 %f2,[%r27];add.f32 %f2,%f2,0f358637BD;rsqrt.approx.ftz.f32 %f2,%f2;add.u32 %r27,%r20,5124;st.shared.f32 [%r27],%f2;
+ mad.lo.u32 %r15,%r10,%r0,%r7;mul.wide.u32 %d10,%r15,2;add.u64 %d11,%d2,%d10;ld.global.b16 %h,[%d11];cvt.f32.f16 %f2,%h;
+ mul.wide.u32 %d11,%r7,4;add.u64 %d12,%d5,%d11;ld.global.f32 %f3,[%d12];add.f32 %f2,%f2,%f3;
+ abs.f32 %f3,%f2;neg.f32 %f3,%f3;mul.f32 %f3,%f3,0f3FB8AA3B;ex2.approx.ftz.f32 %f3,%f3;add.f32 %f3,%f3,0f3F800000;lg2.approx.ftz.f32 %f3,%f3;mul.f32 %f3,%f3,0f3F317218;max.f32 %f2,%f2,0f00000000;add.f32 %f2,%f2,%f3;
+ add.u64 %d12,%d4,%d11;ld.global.f32 %f3,[%d12];mul.f32 %f2,%f2,%f3;mul.f32 %f2,%f2,0f3FB8AA3B;ex2.approx.ftz.f32 %f2,%f2;add.u32 %r27,%r20,5128;st.shared.f32 [%r27],%f2;
+ add.u64 %d11,%d3,%d10;ld.global.b16 %h,[%d11];cvt.f32.f16 %f2,%h;neg.f32 %f2,%f2;mul.f32 %f2,%f2,0f3FB8AA3B;ex2.approx.ftz.f32 %f2,%f2;add.f32 %f2,%f2,0f3F800000;div.rn.f32 %f2,0f3F800000,%f2;add.u32 %r27,%r20,5132;st.shared.f32 [%r27],%f2;
+SCALAR_WAIT:
+ bar.sync 0;
+ add.u32 %r27,%r20,5120;ld.shared.f32 %f2,[%r27];mul.f32 %f0,%f0,%f2;st.shared.f32 [%r21],%f0;
+ add.u32 %r27,%r20,5124;ld.shared.f32 %f2,[%r27];mul.f32 %f1,%f1,%f2;st.shared.f32 [%r22],%f1;
+ add.u32 %r27,%r20,5128;ld.shared.f32 %f4,[%r27];add.u32 %r27,%r20,5132;ld.shared.f32 %f5,[%r27];bar.sync 0;
+ mov.f32 %f10,0f00000000;setp.lt.u32 %valid,%r8,%r3;@!%valid bra OUTPUT_NORM;
+ mov.u32 %r28,0;mov.f32 %f6,0f00000000;
+MEMORY:
+ setp.ge.u32 %p,%r28,%r2;@%p bra DELTA;
+ mul.lo.u32 %r29,%r28,4;add.u32 %r29,%r20,%r29;add.u32 %r29,%r29,1024;ld.shared.f32 %f7,[%r29];
+ mul.wide.u32 %d17,%r28,%r3;shl.b64 %d17,%d17,2;add.u64 %d17,%d16,%d17;ld.global.f32 %f8,[%d17];fma.rn.f32 %f6,%f7,%f8,%f6;
+ add.u32 %r28,%r28,1;bra MEMORY;
+DELTA:
+ mul.f32 %f6,%f6,%f4;mad.lo.u32 %r15,%r7,%r3,%r8;mad.lo.u32 %r15,%r10,%r12,%r15;mad.lo.u32 %r15,%r14,2,%r15;
+ mul.wide.u32 %d17,%r15,2;add.u64 %d17,%d0,%d17;ld.global.b16 %h,[%d17];cvt.f32.f16 %f7,%h;sub.f32 %f6,%f7,%f6;mul.f32 %f6,%f6,%f5;mov.u32 %r28,0;
+UPDATE:
+ setp.ge.u32 %p,%r28,%r2;@%p bra OUTPUT_NORM;
+ mul.lo.u32 %r29,%r28,4;add.u32 %r29,%r20,%r29;ld.shared.f32 %f9,[%r29];add.u32 %r29,%r29,1024;ld.shared.f32 %f7,[%r29];
+ mul.wide.u32 %d17,%r28,%r3;shl.b64 %d17,%d17,2;add.u64 %d17,%d16,%d17;ld.global.f32 %f8,[%d17];mul.f32 %f8,%f8,%f4;fma.rn.f32 %f8,%f7,%f6,%f8;st.global.f32 [%d17],%f8;fma.rn.f32 %f10,%f9,%f8,%f10;
+ add.u32 %r28,%r28,1;bra UPDATE;
+OUTPUT_NORM:
+ cvt.rn.f16.f32 %h,%f10;cvt.f32.f16 %f10,%h;st.shared.f32 [%r25],%f10;mul.f32 %f11,%f10,%f10;st.shared.f32 [%r23],%f11;bar.sync 0;mov.u32 %r26,128;
+OUT_REDUCE:
+ setp.ge.u32 %p,%r8,%r26;@%p bra OUT_WAIT;
+ mul.lo.u32 %r27,%r26,4;add.u32 %r28,%r23,%r27;ld.shared.f32 %f2,[%r23];ld.shared.f32 %f3,[%r28];add.f32 %f2,%f2,%f3;st.shared.f32 [%r23],%f2;
+OUT_WAIT:
+ bar.sync 0;shr.u32 %r26,%r26,1;setp.ne.u32 %p,%r26,0;@%p bra OUT_REDUCE;
+ setp.ne.u32 %p,%r8,0;@%p bra INV_WAIT;
+ add.u32 %r27,%r20,2048;ld.shared.f32 %f2,[%r27];cvt.rn.f32.u32 %f3,%r3;div.rn.f32 %f2,%f2,%f3;add.f32 %f2,%f2,%f31;rsqrt.approx.ftz.f32 %f2,%f2;add.u32 %r27,%r20,5120;st.shared.f32 [%r27],%f2;
+INV_WAIT:
+ bar.sync 0;@!%valid bra NEXT;
+ add.u32 %r27,%r20,5120;ld.shared.f32 %f2,[%r27];mul.f32 %f10,%f10,%f2;
+ mul.wide.u32 %d17,%r8,4;add.u64 %d17,%d6,%d17;ld.global.f32 %f2,[%d17];mul.f32 %f10,%f10,%f2;
+ mad.lo.u32 %r15,%r7,%r3,%r8;mad.lo.u32 %r15,%r10,%r13,%r15;mul.wide.u32 %d17,%r15,2;add.u64 %d18,%d1,%d17;ld.global.b16 %h,[%d18];cvt.f32.f16 %f2,%h;
+ neg.f32 %f3,%f2;mul.f32 %f3,%f3,0f3FB8AA3B;ex2.approx.ftz.f32 %f3,%f3;add.f32 %f3,%f3,0f3F800000;div.rn.f32 %f2,%f2,%f3;mul.f32 %f10,%f10,%f2;cvt.rn.f16.f32 %h,%f10;add.u64 %d18,%d8,%d17;st.global.b16 [%d18],%h;
+NEXT:
+ bar.sync 0;add.u32 %r9,%r9,1;bra TOKEN;
+DONE:ret;
+}
