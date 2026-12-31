@@ -810,17 +810,39 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_chat_continuations_preserve_turn_checkpoint_across_tool_rounds() {
-        chat_continuation_regression(crate::backend::Backend::Cpu).await;
+        chat_continuation_regression(
+            crate::backend::Backend::Cpu,
+            crate::options::GpuLayers::default(),
+        )
+        .await;
     }
 
     #[cfg(feature = "cuda")]
     #[tokio::test]
     #[ignore = "requires CUDA; generated dense hybrid model"]
     async fn cuda_hybrid_chat_continuations_preserve_turn_checkpoint_across_tool_rounds() {
-        chat_continuation_regression(crate::backend::Backend::Cuda).await;
+        chat_continuation_regression(
+            crate::backend::Backend::Cuda,
+            crate::options::GpuLayers::default(),
+        )
+        .await;
     }
 
-    async fn chat_continuation_regression(backend: crate::backend::Backend) {
+    #[cfg(feature = "cuda")]
+    #[tokio::test]
+    #[ignore = "requires CUDA; mixed CPU/GPU dialogue and tool-round cache reuse"]
+    async fn cuda_mixed_chat_continuations_preserve_turn_checkpoint() {
+        chat_continuation_regression(
+            crate::backend::Backend::Cuda,
+            crate::options::GpuLayers::Count(2),
+        )
+        .await;
+    }
+
+    async fn chat_continuation_regression(
+        backend: crate::backend::Backend,
+        gpu_layers: crate::options::GpuLayers,
+    ) {
         use crate::chat::{Message, render_qwen35};
         use serde_json::json;
 
@@ -879,6 +901,7 @@ mod tests {
         let path = crate::test_fixture::hybrid_dense_model(true);
         let open = || {
             let mut model = Model::open(&path, 4096).unwrap();
+            model.context_options.gpu_layers = gpu_layers;
             model.set_backend(backend, 0, 1).unwrap();
             spawn_engine(model, "turn-test".into(), 1, 4).unwrap()
         };

@@ -3,7 +3,7 @@
 use crate::{
     backend::GpuInfo,
     memory::{DeviceMemoryPlan, MemoryPlan, RESERVE, budget, product},
-    options::{ContextOptions, KvType},
+    options::{ContextOptions, GpuLayerPolicy, GpuLayers, KvType},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -182,6 +182,9 @@ impl PlacementInput<'_> {
             crate::hardware::human_bytes(ram_budget as u64)
         );
         Ok(MemoryPlan {
+            cpu_layers: 0,
+            gpu_layers: n,
+            weights_cpu_bytes: 0,
             gpu_split: crate::options::GpuSplit::Layer,
             row_split: Vec::new(),
             kv_type: o.kv_cache_type.resolved(true),
@@ -210,6 +213,89 @@ impl PlacementInput<'_> {
             attention_block_size: o.attention_block_size.min(self.context),
             devices,
         })
+    }
+
+    /// Keep a CPU prefix in RAM and a contiguous suffix on one GPU. Automatic
+    /// placement maximizes GPU layer count without shrinking context or slots.
+    pub fn build_mixed(
+        &self,
+        host_layer_weights: &[usize],
+        host_embedding: usize,
+        host_workspace: usize,
+    ) -> Result<MemoryPlan> {
+        self.options.validate()?;
+        let n = self.layers.len();
+        ensure!(
+            self.devices.len() == 1,
+            "--gpu-layers auto/N requires exactly one GPU"
+        );
+        ensure!(
+            host_layer_weights.len() == n && n > 0,
+            "invalid CPU/GPU layer costs"
+        );
+        let prefixes = match self.options.gpu_layers {
+            GpuLayers::Count(count) => {
+                ensure!(
+                    count > 0 && count <= n,
+                    "GPU layer count must be within 1..={n}"
+                );
+                n - count..n - count + 1
+            }
+            GpuLayers::Policy(GpuLayerPolicy::Auto) => 0..n,
+            GpuLayers::Policy(GpuLayerPolicy::All) => 0..1,
+        };
+        let mut last_error = None;
+        for cpu_layers in prefixes {
+            let prefix = &self.layers[..cpu_layers];
+            let cpu_kv = sum(prefix.iter().map(|l| l.kv))?;
+            let cpu_state = sum(prefix.iter().map(|l| l.persistent))?;
+            let cpu_weights = if cpu_layers == 0 {
+                0
+            } else {
+                sum(host_layer_weights[..cpu_layers]
+                    .iter()
+                    .copied()
+                    .chain([host_embedding]))?
+            };
+            let host_base = sum([
+                self.host_base,
+                cpu_weights,
+                cpu_kv,
+                cpu_state,
+                if cpu_layers > 0 { host_workspace } else { 0 },
+            ])?;
+            let input = PlacementInput {
+                layers: &self.layers[cpu_layers..],
+                devices: self.devices,
+                options: self.options,
+                context: self.context,
+                slots: self.slots,
+                embedding: if cpu_layers == 0 { self.embedding } else { 0 },
+                output: self.output,
+                tied_output: cpu_layers == 0 && self.tied_output,
+                workspace: self.workspace,
+                host_base,
+                available_ram: self.available_ram,
+            };
+            match input.build() {
+                Ok(mut plan) => {
+                    plan.cpu_layers = cpu_layers;
+                    plan.gpu_layers = n - cpu_layers;
+                    plan.weights_cpu_bytes = cpu_weights;
+                    plan.ram_kv_layers += prefix.iter().filter(|l| l.kv > 0).count();
+                    plan.kv_bytes = sum([plan.kv_bytes, cpu_kv])?;
+                    plan.recurrent_bytes = sum([plan.recurrent_bytes, cpu_state])?;
+                    for device in &mut plan.devices {
+                        device.layer_start += cpu_layers;
+                        device.layer_end += cpu_layers;
+                    }
+                    return Ok(plan);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no mixed placement candidates")))
+            .context("no CPU/GPU placement fits RAM/VRAM; adjust GPU layers, memory budgets, KV format or context/slots, or select --backend cpu")
     }
 }
 
@@ -387,6 +473,9 @@ pub fn parallel_plan(
             })
             .collect::<Vec<_>>();
         return Ok(MemoryPlan {
+            cpu_layers: 0,
+            gpu_layers: layers,
+            weights_cpu_bytes: 0,
             gpu_split: mode,
             row_split: spare,
             kv_type: o.kv_cache_type.resolved(true),
@@ -420,6 +509,66 @@ pub fn parallel_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_placement_preserves_context_and_accounts_for_both_memories() {
+        let devices = [GpuInfo {
+            index: 0,
+            name: "small GPU".into(),
+            free_bytes: 300,
+            total_bytes: 300,
+            compute_major: 6,
+            compute_minor: 1,
+        }];
+        let mut layers = vec![
+            LayerMemory {
+                weights: 100,
+                kv: 20,
+                persistent: 0
+            };
+            4
+        ];
+        layers[0].kv = 0;
+        layers[0].persistent = 30;
+        let mut options = ContextOptions {
+            gpu_layers: GpuLayers::Policy(GpuLayerPolicy::Auto),
+            ..Default::default()
+        };
+        let plan = |options: &ContextOptions, available_ram| {
+            PlacementInput {
+                layers: &layers,
+                devices: &devices,
+                options,
+                context: 45000,
+                slots: 2,
+                embedding: 20,
+                output: 20,
+                tied_output: true,
+                workspace: 20,
+                host_base: 100,
+                available_ram,
+            }
+            .build_mixed(&[80; 4], 20, 50)
+        };
+        let p = plan(&options, 10000).unwrap();
+        assert_eq!((p.cpu_layers, p.gpu_layers), (2, 2));
+        assert_eq!((p.context, p.slots), (45000, 2));
+        assert_eq!((p.devices[0].layer_start, p.devices[0].layer_end), (2, 4));
+        assert_eq!(p.weights_cpu_bytes, 180);
+        assert_eq!(p.weights_gpu_bytes, 220);
+        assert_eq!((p.required_ram_bytes, p.required_gpu_bytes), (380, 280));
+        assert_eq!((p.ram_kv_layers, p.gpu_kv_layers), (1, 2));
+        assert_eq!((p.kv_bytes, p.recurrent_bytes), (60, 30));
+        assert!(plan(&options, 400).is_err());
+        options.gpu_layers = GpuLayers::Count(3);
+        assert!(plan(&options, 10000).is_err());
+        options.gpu_layers = GpuLayers::Count(1);
+        assert_eq!(plan(&options, 10000).unwrap().cpu_layers, 3);
+        options.gpu_layers = GpuLayers::Count(5);
+        assert!(plan(&options, 10000).is_err());
+        options.gpu_layers = GpuLayers::default();
+        assert!(plan(&options, 10000).is_err());
+    }
 
     #[test]
     fn tensor_shards_cover_units_and_respect_primary_cache_budget() {

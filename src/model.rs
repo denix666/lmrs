@@ -250,9 +250,19 @@ impl Model {
     pub fn backend_name(&self) -> &'static str {
         #[cfg(feature = "cuda")]
         if self.cuda.is_some() {
-            return "cuda";
+            return if self.cpu_layers() > 0 {
+                "hybrid"
+            } else {
+                "cuda"
+            };
         }
         "cpu"
+    }
+
+    fn cpu_layers(&self) -> usize {
+        self.memory_plan
+            .as_ref()
+            .map_or(self.cfg.n_layers, |plan| plan.cpu_layers)
     }
 
     pub fn new_cache(&self, max_ctx: usize) -> Result<KvCache> {
@@ -260,19 +270,30 @@ impl Model {
             max_ctx > 0 && max_ctx <= self.max_ctx,
             "cache exceeds configured context"
         );
-        if self.backend_name() == "cpu" {
+        let cpu_layers = self.cpu_layers();
+        if cpu_layers > 0 {
             let mut config = self.cfg.clone();
+            config.n_layers = cpu_layers;
             if let Some(hybrid) = &self.hybrid {
-                config.n_layers = hybrid.cfg.full_layers();
+                config.n_layers = hybrid.cfg.recurrent[..cpu_layers]
+                    .iter()
+                    .filter(|&&r| !r)
+                    .count();
             }
             let mut cache = KvCache::try_new(
                 &config,
                 max_ctx,
-                self.context_options.kv_cache_type.resolved(false),
+                self.memory_plan
+                    .as_ref()
+                    .map_or(self.context_options.kv_cache_type.resolved(false), |plan| {
+                        plan.kv_type
+                    }),
                 self.context_options.attention_block_size,
             )?;
             if let Some(hybrid) = &self.hybrid {
-                cache.hybrid = Some(crate::hybrid::HybridCache::new(&hybrid.cfg)?);
+                let mut config = hybrid.cfg.clone();
+                config.recurrent.truncate(cpu_layers);
+                cache.hybrid = Some(crate::hybrid::HybridCache::new(&config)?);
             }
             return Ok(cache);
         }
@@ -322,14 +343,14 @@ impl Model {
             cuda.lock()
                 .map_err(|_| anyhow!("CUDA backend lock poisoned"))?
                 .checkpoint_recurrent(slot)?;
-            cache.checkpoint_pos = Some(position);
-            return Ok(());
         }
-        cache
-            .hybrid
-            .as_mut()
-            .context("missing hybrid cache")?
-            .checkpoint();
+        if self.cpu_layers() > 0 {
+            cache
+                .hybrid
+                .as_mut()
+                .context("missing hybrid CPU cache")?
+                .checkpoint();
+        }
         cache.checkpoint_pos = Some(position);
         Ok(())
     }
@@ -353,17 +374,16 @@ impl Model {
             cuda.lock()
                 .map_err(|_| anyhow!("CUDA backend lock poisoned"))?
                 .checkpoint_turn_recurrent(slot)?;
-            cache.turn_checkpoint_pos = Some(position);
-            return Ok(());
         }
-        if let Some(hybrid) = &mut cache.hybrid {
+        if self.cpu_layers() > 0 {
+            let hybrid = cache.hybrid.as_mut().context("missing hybrid CPU cache")?;
             ensure!(
                 cache.recurrent_position == position && hybrid.position == position,
                 "turn checkpoint position mismatch"
             );
             hybrid.checkpoint_turn();
-            cache.turn_checkpoint_pos = Some(position);
         }
+        cache.turn_checkpoint_pos = Some(position);
         Ok(())
     }
 
@@ -401,14 +421,14 @@ impl Model {
             } else {
                 cuda.restore_recurrent(slot, position == 0)?;
             }
-            cache.recurrent_position = position;
-            return Ok(());
         }
-        cache
-            .hybrid
-            .as_mut()
-            .context("missing hybrid cache")?
-            .restore(position)?;
+        if self.cpu_layers() > 0 {
+            cache
+                .hybrid
+                .as_mut()
+                .context("missing hybrid CPU cache")?
+                .restore(position)?;
+        }
         cache.checkpoint_pos = cache
             .checkpoint_pos
             .filter(|&p| position > 0 && p <= position);
@@ -445,6 +465,7 @@ impl Model {
             0,
         )?;
         plan.recurrent_bytes = recurrent;
+        plan.cpu_layers = self.cfg.n_layers;
         Ok(plan)
     }
 
@@ -1009,10 +1030,19 @@ impl Model {
 
         #[cfg(feature = "cuda")]
         if let Some(cuda) = &self.cuda {
-            let result = cuda
+            let mut gpu = cuda
                 .lock()
-                .map_err(|_| anyhow!("CUDA backend lock poisoned"))?
-                .forward(groups, want_logits)?;
+                .map_err(|_| anyhow!("CUDA backend lock poisoned"))?;
+            let result = if self.cpu_layers() == 0 {
+                gpu.forward(groups, want_logits)?
+            } else {
+                let hidden = if let Some(hybrid) = &self.hybrid {
+                    hybrid.forward_layers(self, kv, groups, self.cpu_layers())?
+                } else {
+                    self.forward_dense_layers(kv, groups, &items, &group_ranges, self.cpu_layers())?
+                };
+                gpu.forward_with_input(groups, want_logits, Some(&hidden))?
+            };
             if self.hybrid.is_some() {
                 for group in groups {
                     kv[group.slot].recurrent_position = group.start_pos + group.tokens.len();
@@ -1028,11 +1058,47 @@ impl Model {
             }
             return Ok(result);
         }
+        let h = self.forward_dense_layers(kv, groups, &items, &group_ranges, cfg.n_layers)?;
+        let mut selected_indices = Vec::new();
+        let mut selected_normed = Vec::new();
+        for (gi, want) in want_logits.iter().enumerate() {
+            if *want {
+                let idx = last_item[gi];
+                selected_indices.push(gi);
+                selected_normed.push(rmsnorm(&h[idx], &self.output_norm, cfg.rms_eps));
+            }
+        }
+        let mut results = vec![None; groups.len()];
+        if !selected_indices.is_empty() {
+            let xs: Vec<&[f32]> = selected_normed.iter().map(|v| v.as_slice()).collect();
+            let out_tensor = self.output.as_ref().unwrap_or(&self.token_embd);
+            let logits = self.matmul(out_tensor, &xs);
+            for (gi, logits) in selected_indices.into_iter().zip(logits.into_iter()) {
+                results[gi] = Some(logits);
+            }
+        }
+        Ok(results)
+    }
+
+    fn forward_dense_layers(
+        &self,
+        kv: &mut [KvCache],
+        groups: &[ForwardGroup],
+        items: &[Item],
+        group_ranges: &[(usize, usize)],
+        layer_count: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        ensure!(
+            layer_count <= self.layers.len(),
+            "CPU layer range out of bounds"
+        );
+        let cfg = &self.cfg;
+        let batch = items.len();
         let mut h: Vec<Vec<f32>> = items.iter().map(|it| self.embedding(it.token)).collect();
         let positions: Vec<_> = items.iter().map(|it| it.pos).collect();
         let (rope_cos, rope_sin) = self.rope.batch(&positions);
 
-        for (li, layer) in self.layers.iter().enumerate() {
+        for (li, layer) in self.layers.iter().take(layer_count).enumerate() {
             // --- Attention block ---
             let normed: Vec<Vec<f32>> = h
                 .iter()
@@ -1127,25 +1193,7 @@ impl Model {
             }
         }
 
-        let mut selected_indices = Vec::new();
-        let mut selected_normed = Vec::new();
-        for (gi, want) in want_logits.iter().enumerate() {
-            if *want {
-                let idx = last_item[gi];
-                selected_indices.push(gi);
-                selected_normed.push(rmsnorm(&h[idx], &self.output_norm, cfg.rms_eps));
-            }
-        }
-        let mut results = vec![None; groups.len()];
-        if !selected_indices.is_empty() {
-            let xs: Vec<&[f32]> = selected_normed.iter().map(|v| v.as_slice()).collect();
-            let out_tensor = self.output.as_ref().unwrap_or(&self.token_embd);
-            let logits = self.matmul(out_tensor, &xs);
-            for (gi, logits) in selected_indices.into_iter().zip(logits.into_iter()) {
-                results[gi] = Some(logits);
-            }
-        }
-        Ok(results)
+        Ok(h)
     }
 
     /// Causal attention tiled over queries, sharing K/V loads between query

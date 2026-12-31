@@ -36,6 +36,7 @@ pub struct BenchResult {
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub text: String,
+    pub memory: crate::memory::MemoryPlan,
 }
 
 pub fn run_bench(
@@ -48,6 +49,31 @@ pub fn run_bench(
     options: crate::options::ContextOptions,
     context: Option<usize>,
 ) -> Result<BenchResult> {
+    run_profile(
+        model_path,
+        gen_tokens,
+        prompt_tokens,
+        threads,
+        backend,
+        gpu_device,
+        options,
+        context,
+        1,
+    )
+}
+
+pub fn run_profile(
+    model_path: &Path,
+    gen_tokens: usize,
+    prompt_tokens: usize,
+    threads: usize,
+    backend: crate::backend::Backend,
+    gpu_device: usize,
+    options: crate::options::ContextOptions,
+    context: Option<usize>,
+    slots: usize,
+) -> Result<BenchResult> {
+    ensure!(slots > 0, "benchmark needs at least one slot");
     init_threads(threads);
     if std::env::var_os("LMRS_PROFILE").is_some() {
         crate::model::PROFILE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -67,10 +93,16 @@ pub fn run_bench(
         "benchmark requires {needed} tokens, configured context is {ctx}"
     );
     model.set_context(ctx, options)?;
-    model.set_backend(backend, gpu_device, 1)?;
+    model.set_backend(backend, gpu_device, slots)?;
+    let memory = model
+        .memory_plan
+        .clone()
+        .context("missing benchmark memory plan")?;
     let load_secs = t_load.elapsed().as_secs_f64();
     eprintln!("Benchmark backend: {}", model.backend_name());
-    let mut kv = vec![model.new_cache(ctx)?];
+    let mut kv = (0..slots)
+        .map(|_| model.new_cache(ctx))
+        .collect::<Result<Vec<_>>>()?;
 
     let mut sampler = Sampler::new(Some(42));
     let params = SamplingParams {
@@ -175,5 +207,6 @@ pub fn run_bench(
         prefill_secs,
         decode_secs,
         text,
+        memory,
     })
 }

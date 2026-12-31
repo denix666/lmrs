@@ -4,6 +4,10 @@
 
 ## Saved settings
 
+`lmrs --optimize` ignores saved compute settings, retains the API address/port,
+and creates a timestamped backup before applying a measured replacement profile.
+Its minimum context is 32768 tokens. See [automatic setup](optimize.md).
+
 Configuration is stored at `~/.config/lmrs/config.toml` (respects
 `XDG_CONFIG_HOME`). Models are stored in `~/.local/share/lmrs/models`
 (respects `XDG_DATA_HOME`).
@@ -22,6 +26,7 @@ backend = "auto"      # first-run selection; successful startup saves cpu/cuda
 gpu_device = 0
 # gpu_devices = "0,1" # optional ordered multi-GPU selection; "auto" discovers devices
 gpu_split = "auto"
+gpu_layers = "all"    # "auto" or a positive count enables CPU/GPU layer placement
 host = "127.0.0.1"
 port = 8080
 ctx_size = 16384
@@ -59,6 +64,7 @@ an option is omitted; `bench` uses its own defaults and does not save settings.
 | `--yarn-attention-factor F\|auto` | Override/restore automatic YaRN amplitude scaling; default `1 + 0.1 ln(factor)` or matching GGUF metadata. |
 | `--kv-cache-type auto\|f32\|f16\|q8` | CPU supports all three concrete formats; CUDA supports F16/Q8. `auto` resolves to CPU F32 / CUDA F16. |
 | `--gpu-weight-type auto\|f16\|q8\|native` | `native` preserves Q4_K/Q5_K/Q6_K/Q8_0 tensors. `q8` preserves Q8_0 only; `f16` expands weights. `auto` prefers FP16 when it fits, otherwise native storage. |
+| `--gpu-layers all\|auto\|N` | All layers on GPU (default), automatic CPU/GPU placement, or an exact GPU suffix length. Mixed placement supports one GPU; see [Mixed CPU/GPU](cpu-gpu.md). |
 | `--ram-offload` / `--no-ram-offload` | Enable/disable CUDA KV-layer offload. Disabled by default; omission preserves the saved setting. |
 | `--gpu-memory-mib N\|auto`, `--ram-memory-mib N\|auto` | Common per-GPU and host planning ceilings, bounded by available memory. `auto` clears a saved ceiling. Defaults: free VRAM per device and 90% of available RAM. |
 | `--attention-block-size N` | Key-block size, 256–65536; default 16384, capped at 4096 on CPU. |
@@ -74,7 +80,7 @@ lmrs serve --model qwen3-4b-q8_0 --backend cuda --slots 1 \
 ```
 
 The same interface accepts `--ctx-size 512k` or larger on sufficiently capable
-hardware. Disabling offload requires the complete CUDA KV cache to fit VRAM:
+hardware. Disabling KV offload requires the GPU-assigned layers' KV cache to fit VRAM:
 
 ```bash
 lmrs serve --no-ram-offload

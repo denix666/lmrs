@@ -42,11 +42,20 @@ impl Hardware {
         let logical_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
+        physical_cores = physical_core_count(&cpuinfo)
+            .max(physical_cores)
+            .min(logical_cores);
         if physical_cores == 0 {
             physical_cores = logical_cores;
         }
         let has = |f: &str| flags.split_whitespace().any(|x| x == f);
-        let (mem_total_bytes, mem_available_bytes) = read_meminfo();
+        let (mem_total_bytes, host_available) = read_meminfo();
+        let mem_available_bytes = cgroup_available_memory(
+            &fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
+            &fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+            host_available,
+            |path| fs::read_to_string(path).ok(),
+        );
         let disk_free_bytes = disk_free(config::models_dir().ok().as_deref());
         Self {
             cpu_model,
@@ -126,7 +135,7 @@ impl Hardware {
             }
         ));
         lines.push(format!(
-            "RAM: {:.1} GiB total, {:.1} GiB available",
+            "RAM: {:.1} GiB total, {:.1} GiB available to this process",
             self.mem_total_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
             self.mem_available_bytes as f64 / 1024.0 / 1024.0 / 1024.0
         ));
@@ -159,6 +168,152 @@ impl Hardware {
             self.est_bandwidth_gbps() * 0.9
         ));
         lines
+    }
+}
+
+fn physical_core_count(cpuinfo: &str) -> usize {
+    let mut cores = std::collections::HashSet::new();
+    for cpu in cpuinfo.split("\n\n") {
+        let mut socket = "0";
+        let mut core = None;
+        for line in cpu.lines() {
+            if let Some((key, value)) = line.split_once(':') {
+                match key.trim() {
+                    "physical id" => socket = value.trim(),
+                    "core id" => core = Some(value.trim()),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(core) = core {
+            cores.insert((socket, core));
+        }
+    }
+    cores.len()
+}
+
+fn cgroup_available_memory(
+    membership: &str,
+    mounts: &str,
+    host_available: u64,
+    read: impl Fn(&Path) -> Option<String>,
+) -> u64 {
+    let Some(group) = membership.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return host_available;
+    };
+    let group = Path::new(group);
+    if group
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return host_available;
+    }
+    let unescape = |value: &str| {
+        value
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+    };
+    let mut available = host_available;
+    for mount in mounts.lines() {
+        let Some((fields, filesystem)) = mount.split_once(" - ") else {
+            continue;
+        };
+        if filesystem.split_whitespace().next() != Some("cgroup2") {
+            continue;
+        }
+        let fields = fields.split_whitespace().collect::<Vec<_>>();
+        if fields.len() < 5 {
+            continue;
+        }
+        let root = unescape(fields[3]);
+        let mountpoint = std::path::PathBuf::from(unescape(fields[4]));
+        let Ok(relative) = group.strip_prefix(&root) else {
+            continue;
+        };
+        let mut directory = mountpoint.join(relative);
+        while directory.starts_with(&mountpoint) {
+            let usage =
+                read(&directory.join("memory.current")).and_then(|s| s.trim().parse::<u64>().ok());
+            if let Some(usage) = usage {
+                let inactive = read(&directory.join("memory.stat"))
+                    .and_then(|stat| {
+                        stat.lines().find_map(|line| {
+                            let (key, value) = line.split_once(' ')?;
+                            (key == "inactive_file")
+                                .then(|| value.trim().parse::<u64>().ok())
+                                .flatten()
+                        })
+                    })
+                    .unwrap_or(0)
+                    .min(usage);
+                for name in ["memory.max", "memory.high"] {
+                    if let Some(limit) =
+                        read(&directory.join(name)).and_then(|s| s.trim().parse::<u64>().ok())
+                    {
+                        available =
+                            available.min(limit.saturating_sub(usage.saturating_sub(inactive)));
+                    }
+                }
+            }
+            if directory == mountpoint || !directory.pop() {
+                break;
+            }
+        }
+    }
+    available
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    #[test]
+    fn counts_physical_cores_across_sockets_without_counting_smt_twice() {
+        let mut info = String::new();
+        for socket in 0..2 {
+            for core in 0..3 {
+                for _ in 0..2 {
+                    info.push_str(&format!("physical id : {socket}\ncore id : {core}\n\n"));
+                }
+            }
+        }
+        assert_eq!(physical_core_count(&info), 6);
+        assert_eq!(physical_core_count("model name: unavailable\n"), 0);
+    }
+
+    #[test]
+    fn memory_budget_respects_cgroup_ancestors_and_reclaimable_file_cache() {
+        let mut files = std::collections::HashMap::from([
+            ("/fake/cgroup/job/memory.max", "5000"),
+            ("/fake/cgroup/job/memory.current", "2500"),
+            ("/fake/cgroup/job/memory.stat", "inactive_file 200\n"),
+            ("/fake/cgroup/memory.max", "6000"),
+            ("/fake/cgroup/memory.current", "4000"),
+            ("/fake/cgroup/memory.stat", "inactive_file 1000\n"),
+        ]);
+        let mount = "1 0 0:1 /scope /fake/cgroup rw - cgroup2 cgroup rw";
+        let available = |files: &std::collections::HashMap<&str, &str>| {
+            cgroup_available_memory("0::/scope/job\n", mount, 8000, |path| {
+                files
+                    .get(path.to_str().unwrap())
+                    .map(|value| value.to_string())
+            })
+        };
+        assert_eq!(available(&files), 2700);
+        files.insert("/fake/cgroup/memory.high", "3500");
+        assert_eq!(available(&files), 500);
+        files.insert("/fake/cgroup/memory.high", "max");
+        files.insert("/fake/cgroup/job/memory.max", "0");
+        assert_eq!(available(&files), 0);
+        assert_eq!(cgroup_available_memory("", mount, 8000, |_| None), 8000);
+        assert_eq!(
+            cgroup_available_memory("0::/../../escape\n", mount, 8000, |_| panic!(
+                "must not traverse outside mount"
+            )),
+            8000
+        );
     }
 }
 

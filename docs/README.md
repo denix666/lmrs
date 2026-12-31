@@ -7,10 +7,13 @@
 | Topic | Contents |
 | --- | --- |
 | [Getting started](getting-started.md) | Requirements, builds, first launch, model selection and upgrading from 0.1.x. |
+| [Automatic setup](optimize.md) | Measured hardware tuning, context ≥32k and timestamped configuration backups. |
 | [CLI reference](cli.md) | Commands and server options. |
+| [Model catalog](models.md) | All model choices, memory-fit statuses and Qwen3.5-9B artifact details. |
 | [Configuration](configuration.md) | Saved settings, context capacity, RoPE, KV formats and memory planning. |
 | [systemd service](systemd.md) | Installation, service management, logs and startup at boot. |
 | [CUDA](cuda.md) | GPU selection, weight storage, KV offload and concurrent slots. |
+| [Mixed CPU/GPU](cpu-gpu.md) | Partial GPU layer placement, RAM/VRAM planning and cache behavior. |
 | [Multi-GPU](multi-gpu.md) | Layer/tensor/expert placement, transport and hardware acceptance. |
 | [HTTP API](api.md) | Endpoints, request examples, streaming, thinking, tools and prefix caching. |
 | [Client integration](clients.md) | OpenAI-compatible clients, OpenCode, Magpie and context-limit troubleshooting. |

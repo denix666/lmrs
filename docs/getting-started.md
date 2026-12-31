@@ -6,13 +6,13 @@
 
 - Linux x86_64 (AVX2/FMA CPU strongly recommended; other platforms work with
   scalar fallback).
-- Rust toolchain with edition 2024 support (recent stable/nightly).
+- Rust 1.89 or newer with edition 2024 support.
 - About 1 GB free disk for the smallest catalog model.
 - For GPU inference: NVIDIA compute capability 6.1+ (including Pascal P620), a
   CUDA-12-compatible driver and `libcublas.so.12`/`libcublasLt.so.12`.
   CUDA is optional at runtime. Pascal requires the CUDA 12.x library series.
 
-See the [CUDA guide](cuda.md) and [Pascal/P620 setup](pascal-cuda.md) for GPU details.
+See the [CUDA guide](cuda.md) for GPU details.
 
 ## Build
 
@@ -28,10 +28,20 @@ For a smaller CPU-only build:
 cargo build --release --no-default-features
 ```
 
-The binary is `target/release/lmrs`. See [Testing](testing.md) for build checks
-and regression tests.
+The binary is `target/release/lmrs`. See [validation commands](cpu-gpu.md#validation-commands)
+for build checks and CPU/GPU regression tests.
 
 ## First launch
+
+For guided hardware tuning, model selection and a backed-up configuration with
+at least 32k context, use [automatic setup](optimize.md):
+
+```bash
+./target/release/lmrs --optimize
+```
+
+The ordinary startup workflow below uses saved settings and the existing
+first-run selection menu.
 
 From the repository, build the release binary and start it without arguments:
 
@@ -44,10 +54,11 @@ On the first launch, the server:
 
 1. Detects the CPU, available RAM, disk space and CUDA GPUs.
 2. If supported GPUs are available, offers CPU, a specific GPU or multiple
-   devices and saves the choice. It then lists catalog models estimated to fit,
-   including cache capacity for the configured context and slot count. Exact
-   per-device checks run after the selected model metadata is loaded.
-3. Prompts for a model number or id (Enter selects the first model; `q` cancels).
+   devices. It lists the entire model catalog with memory-fit statuses for the
+   configured context and slots. Downloaded models use exact tensor-based plans;
+   missing models use catalog estimates. See [model selection](models.md).
+3. Prompts for a model number or id (Enter selects the first recommended model
+   when one fits; `q` cancels).
 4. Downloads the selected model to `~/.local/share/lmrs/models`, resuming an
    incomplete download or reusing an existing complete file.
 5. Loads the model, saves `~/.config/lmrs/config.toml`, and serves the API on
@@ -90,8 +101,9 @@ With a subcommand, put its options after the subcommand (`lmrs serve
 --port 9090`). Headless startup requires either a saved model or `--model`;
 without either it returns a clear error instead of waiting for terminal input.
 In headless mode, `backend="auto"` selects the configured CUDA device when
-available, otherwise CPU. A model that exceeds VRAM fails with a memory estimate
-and suggested context/slot adjustments rather than silently switching compute.
+available, otherwise CPU. `--gpu-layers auto` enables explicit mixed CPU/GPU
+placement. A model that cannot fit the selected policy fails with a memory
+estimate rather than silently reducing context or slots.
 
 Continue with the [HTTP request examples](api.md#request-examples),
 [client integration](clients.md), [configuration](configuration.md), or

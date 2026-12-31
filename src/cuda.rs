@@ -576,6 +576,11 @@ fn prepare(
         model.context_options.gpu_devices.as_deref(),
         index,
     )?;
+    ensure!(
+        model.context_options.gpu_layers == crate::options::GpuLayers::default()
+            || selected.len() == 1,
+        "--gpu-layers auto/N requires exactly one GPU"
+    );
     let mut contexts = Vec::with_capacity(selected.len());
     for device in &mut selected {
         let ctx = CudaContext::new(device.index)
@@ -615,6 +620,7 @@ fn prepare(
         .try_fold(0usize, |a, b| {
             a.checked_add(b).context("host memory size overflow")
         })?;
+        let mut host_layer_weights = Vec::with_capacity(model.cfg.n_layers);
         let layers = (0..model.cfg.n_layers)
             .map(|li| {
                 let weights = layer_matrices(model, li)
@@ -630,6 +636,15 @@ fn prepare(
                     l.attn_norm.len() + l.attn_q_norm.len() + l.attn_k_norm.len() + l.ffn_norm.len()
                 };
                 let norms = product(&[vectors, 4])?;
+                let host_weights =
+                    layer_matrices(model, li)
+                        .into_iter()
+                        .try_fold(norms, |bytes, tensor| {
+                            bytes
+                                .checked_add(model.gguf.data(tensor).len())
+                                .context("CPU layer size overflow")
+                        })?;
+                host_layer_weights.push(host_weights);
                 let recurrent = model.hybrid.as_ref().is_some_and(|h| h.cfg.recurrent[li]);
                 Ok(LayerMemory {
                     weights: weights.checked_add(norms).context("layer size overflow")?,
@@ -682,7 +697,22 @@ fn prepare(
         let mut candidate = None;
         for split in split_modes {
             let attempt = if split == GpuSplit::Layer {
-                input.build()
+                if options.gpu_layers == crate::options::GpuLayers::default() {
+                    input.build()
+                } else {
+                    let (host_workspace, _) = workspace_bytes(
+                        &model.planning_config()?,
+                        slots,
+                        options.attention_block_size.min(model.max_ctx).min(4096),
+                        false,
+                        0,
+                    )?;
+                    input.build_mixed(
+                        &host_layer_weights,
+                        model.gguf.data(&model.token_embd).len(),
+                        host_workspace,
+                    )
+                }
             } else {
                 ensure!(
                     split != GpuSplit::Expert || moe,
@@ -711,13 +741,15 @@ fn prepare(
         }
         match candidate {
             Some(plan) => {
-                if best
-                    .as_ref()
-                    .is_none_or(|old| plan.ram_kv_layers < old.ram_kv_layers)
-                {
+                if best.as_ref().is_none_or(|old| {
+                    (plan.cpu_layers, plan.ram_kv_layers) < (old.cpu_layers, old.ram_kv_layers)
+                }) {
                     best = Some(plan);
                 }
-                if best.as_ref().is_some_and(|p| p.ram_kv_layers == 0) {
+                if best
+                    .as_ref()
+                    .is_some_and(|p| p.cpu_layers == 0 && p.ram_kv_layers == 0)
+                {
                     break;
                 }
             }
@@ -992,6 +1024,15 @@ impl CudaModel {
         groups: &[ForwardGroup],
         want: &[bool],
     ) -> Result<Vec<Option<Vec<f32>>>> {
+        self.forward_with_input(groups, want, None)
+    }
+
+    pub(crate) fn forward_with_input(
+        &mut self,
+        groups: &[ForwardGroup],
+        want: &[bool],
+        input: Option<&[Vec<f32>]>,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
         ensure!(
             groups.len() == want.len(),
             "CUDA groups/logits length mismatch"
@@ -1003,16 +1044,41 @@ impl CudaModel {
             groups.iter().all(|g| !g.tokens.is_empty()),
             "empty CUDA token group"
         );
+        ensure!(
+            input.is_some() == (self.plan.cpu_layers > 0),
+            "CPU/GPU activation boundary mismatch"
+        );
         let mut hidden: Option<CudaSlice<f16>> = None;
+        if let Some(input) = input {
+            let rows = groups.iter().try_fold(0usize, |n, g| {
+                n.checked_add(g.tokens.len()).context("batch size overflow")
+            })?;
+            let width = self.workers[0].cfg.hidden_size;
+            ensure!(
+                input.len() == rows && input.iter().all(|row| row.len() == width),
+                "invalid CPU activation shape"
+            );
+            product(&[rows, width, 2])?;
+            let values: Vec<_> = input.iter().flatten().map(|&v| f16::from_f32(v)).collect();
+            ensure!(
+                values.iter().all(|v| v.is_finite()),
+                "CPU activations exceed FP16 range"
+            );
+            hidden = Some(self.workers[0].stream.clone_htod(&values)?);
+        }
         let mut output = Vec::new();
         let last = self.workers.len() - 1;
         for i in 0..self.workers.len() {
             let input = if let Some(previous) = hidden.take() {
-                Some(
-                    self.links[i - 1]
-                        .copy(&previous, &self.workers[i].stream)
-                        .with_context(|| format!("transfer into CUDA stage {i}"))?,
-                )
+                if i == 0 {
+                    Some(previous)
+                } else {
+                    Some(
+                        self.links[i - 1]
+                            .copy(&previous, &self.workers[i].stream)
+                            .with_context(|| format!("transfer into CUDA stage {i}"))?,
+                    )
+                }
             } else {
                 None
             };
@@ -2821,9 +2887,20 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA and LMRS_QWEN35_MODEL; trained dense hybrid/native weights"]
     fn cuda_trained_dense_hybrid_native_and_turn_replay_match_cpu() {
+        trained_dense_hybrid_turn_replay(crate::options::GpuLayers::default());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and LMRS_QWEN35_MODEL; mixed CPU/GPU trained-model replay"]
+    fn cuda_mixed_trained_dense_hybrid_and_turn_replay_match_cpu() {
+        trained_dense_hybrid_turn_replay(crate::options::GpuLayers::Count(8));
+    }
+
+    fn trained_dense_hybrid_turn_replay(gpu_layers: crate::options::GpuLayers) {
         crate::bench::init_threads(6);
         let path = std::env::var("LMRS_QWEN35_MODEL").unwrap();
         let options = crate::options::ContextOptions {
+            gpu_layers,
             gpu_weight_type: GpuWeightType::Native,
             kv_cache_type: KvType::F16,
             ..Default::default()
@@ -2903,6 +2980,192 @@ mod tests {
         compare_logits(&cold, &warm);
         let expected = forward(&cpu, &mut ck, 1, &next, 0);
         compare_logits(&expected, &warm);
+    }
+
+    fn mixed_sequence_matches_cpu(cpu: &Model, mixed: &Model, variation_limit: f64) -> f64 {
+        let mut maximum_variation = 0.0f64;
+        let mut compare = |expected: &[f32], actual: &[f32]| {
+            maximum_variation =
+                maximum_variation.max(compare_logits_with_limit(expected, actual, variation_limit));
+        };
+        let mut ck = vec![cpu.new_cache(64).unwrap(), cpu.new_cache(64).unwrap()];
+        let mut mk = vec![mixed.new_cache(64).unwrap(), mixed.new_cache(64).unwrap()];
+        let plan = mixed.memory_plan.as_ref().unwrap();
+        assert_eq!(
+            mixed.backend_name(),
+            if plan.cpu_layers > 0 {
+                "hybrid"
+            } else {
+                "cuda"
+            }
+        );
+        assert_eq!(plan.weights_cpu_bytes > 0, plan.cpu_layers > 0);
+        assert!(plan.weights_gpu_bytes > 0);
+        assert_eq!(plan.cpu_layers + plan.gpu_layers, cpu.cfg.n_layers);
+        if let Some(cache) = &mk[0].hybrid {
+            assert_eq!(cache.states.len(), plan.cpu_layers);
+        }
+        let tokens: Vec<u32> = (1..=18).collect();
+        let groups = [
+            ForwardGroup {
+                slot: 0,
+                tokens: &tokens,
+                start_pos: 0,
+            },
+            ForwardGroup {
+                slot: 1,
+                tokens: &tokens[2..10],
+                start_pos: 0,
+            },
+        ];
+        let expected = cpu.forward(&mut ck, &groups, &[true, false]).unwrap();
+        let actual = mixed.forward(&mut mk, &groups, &[true, false]).unwrap();
+        compare(expected[0].as_ref().unwrap(), actual[0].as_ref().unwrap());
+        assert!(actual[1].is_none());
+        for (model, cache) in [(cpu, &mut ck), (mixed, &mut mk)] {
+            model.checkpoint_turn(cache, 0, 18).unwrap();
+        }
+        let single = [ForwardGroup {
+            slot: 0,
+            tokens: &[19],
+            start_pos: 18,
+        }];
+        let expected = cpu.forward(&mut ck, &single, &[true]).unwrap();
+        let actual = mixed.forward(&mut mk, &single, &[true]).unwrap();
+        compare(expected[0].as_ref().unwrap(), actual[0].as_ref().unwrap());
+        mixed.checkpoint_cache(&mut mk, 0, 19).unwrap();
+        let decode = [ForwardGroup {
+            slot: 0,
+            tokens: &[20, 21],
+            start_pos: 19,
+        }];
+        let first = mixed.forward(&mut mk, &decode, &[true]).unwrap();
+        mixed.restore_cache(&mut mk, 0, 19).unwrap();
+        let repeated = mixed.forward(&mut mk, &decode, &[true]).unwrap();
+        let error = first[0]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(repeated[0].as_ref().unwrap())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(error < 1e-5, "mixed checkpoint replay error {error}");
+        mixed.restore_cache(&mut mk, 0, 18).unwrap();
+        let mut next = tokens;
+        next.extend([22, 23, 24]);
+        let warm = mixed
+            .forward(
+                &mut mk,
+                &[ForwardGroup {
+                    slot: 0,
+                    tokens: &next[18..],
+                    start_pos: 18,
+                }],
+                &[true],
+            )
+            .unwrap();
+        let cold = mixed
+            .forward(
+                &mut mk,
+                &[ForwardGroup {
+                    slot: 1,
+                    tokens: &next,
+                    start_pos: 0,
+                }],
+                &[true],
+            )
+            .unwrap();
+        compare(cold[0].as_ref().unwrap(), warm[0].as_ref().unwrap());
+        let expected = cpu
+            .forward(
+                &mut ck,
+                &[ForwardGroup {
+                    slot: 1,
+                    tokens: &next,
+                    start_pos: 0,
+                }],
+                &[true],
+            )
+            .unwrap();
+        compare(expected[0].as_ref().unwrap(), warm[0].as_ref().unwrap());
+        maximum_variation
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; mixed dense/MoE synthetic checkpoints and slot isolation"]
+    fn cuda_mixed_hybrid_layers_match_cpu() {
+        for path in [
+            crate::test_fixture::hybrid_model(true),
+            crate::test_fixture::hybrid_dense_model(true),
+        ] {
+            for kind in [KvType::F16, KvType::Q8] {
+                let options = crate::options::ContextOptions {
+                    kv_cache_type: kind,
+                    gpu_weight_type: GpuWeightType::Native,
+                    ..Default::default()
+                };
+                let cpu = Model::open_with_options(&path, 64, options.clone()).unwrap();
+                for gpu_layers in [1, 2, 3] {
+                    let mut options = options.clone();
+                    options.gpu_layers = crate::options::GpuLayers::Count(gpu_layers);
+                    let mut mixed = Model::open_with_options(&path, 64, options).unwrap();
+                    mixed
+                        .set_backend(crate::backend::Backend::Cuda, 0, 2)
+                        .unwrap();
+                    mixed_sequence_matches_cpu(&cpu, &mixed, 0.025);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and LMRS_TEST_MODEL (Qwen3); mixed attention caches"]
+    fn cuda_mixed_dense_layers_match_cpu() {
+        let path = std::env::var("LMRS_TEST_MODEL").unwrap();
+        crate::bench::init_threads(6);
+        for kind in [KvType::F16, KvType::Q8] {
+            let options = crate::options::ContextOptions {
+                kv_cache_type: kind,
+                gpu_weight_type: GpuWeightType::Native,
+                ..Default::default()
+            };
+            let cpu =
+                Model::open_with_options(std::path::Path::new(&path), 64, options.clone()).unwrap();
+            // Quantized KV can amplify CPU/FP16 reduction differences. Compare
+            // the mixed path against the same fully resident CUDA workload,
+            // allowing at most one extra percentage point of total variation.
+            let baseline = {
+                let mut resident =
+                    Model::open_with_options(std::path::Path::new(&path), 64, options.clone())
+                        .unwrap();
+                resident
+                    .set_backend(crate::backend::Backend::Cuda, 0, 2)
+                    .unwrap();
+                mixed_sequence_matches_cpu(
+                    &cpu,
+                    &resident,
+                    if kind == KvType::Q8 { 0.05 } else { 0.025 },
+                )
+            };
+            let limit = if kind == KvType::Q8 {
+                (baseline + 0.01).min(0.05)
+            } else {
+                0.025
+            };
+            eprintln!(
+                "Resident {kind:?} probability TV baseline={baseline:.6}; mixed limit={limit:.6}"
+            );
+            for count in [1, cpu.cfg.n_layers / 2, cpu.cfg.n_layers - 1] {
+                let mut options = options.clone();
+                options.gpu_layers = crate::options::GpuLayers::Count(count);
+                let mut mixed =
+                    Model::open_with_options(std::path::Path::new(&path), 64, options).unwrap();
+                mixed
+                    .set_backend(crate::backend::Backend::Cuda, 0, 2)
+                    .unwrap();
+                mixed_sequence_matches_cpu(&cpu, &mixed, limit);
+            }
+        }
     }
 
     fn partition_sequence(gpu: &mut CudaModel, tokens: &[u32]) -> Vec<Vec<f32>> {
@@ -3631,6 +3894,10 @@ mod tests {
     }
 
     fn compare_logits(cpu: &[f32], gpu: &[f32]) {
+        compare_logits_with_limit(cpu, gpu, 0.025);
+    }
+
+    fn compare_logits_with_limit(cpu: &[f32], gpu: &[f32], variation_limit: f64) -> f64 {
         assert_eq!(cpu.len(), gpu.len());
         assert!(gpu.iter().all(|x| x.is_finite()));
         let max_error = cpu
@@ -3663,7 +3930,8 @@ mod tests {
         eprintln!(
             "CPU/CUDA logits: max_abs={max_error:.6} rmse={rmse:.6} probability_TV={total_variation:.6}"
         );
-        assert!(max_error < 0.5 && rmse < 0.08 && total_variation < 0.025);
+        assert!(max_error < 0.5 && rmse < 0.08 && total_variation < variation_limit);
+        total_variation
     }
 
     #[test]

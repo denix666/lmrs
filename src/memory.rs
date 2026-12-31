@@ -6,7 +6,7 @@ use crate::{
     options::{ContextOptions, GpuWeightType, KvType},
 };
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const PREFILL: usize = 128;
 pub const RESERVE: usize = 256 * 1024 * 1024;
@@ -31,8 +31,11 @@ pub fn kv_layer_bytes(
     ])
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryPlan {
+    pub cpu_layers: usize,
+    pub gpu_layers: usize,
+    pub weights_cpu_bytes: usize,
     pub gpu_split: crate::options::GpuSplit,
     pub row_split: Vec<usize>,
     pub devices: Vec<DeviceMemoryPlan>,
@@ -53,7 +56,7 @@ pub struct MemoryPlan {
     pub attention_block_size: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceMemoryPlan {
     pub recurrent_layers: usize,
     pub index: usize,
@@ -177,6 +180,9 @@ impl MemoryPlan {
             human_bytes(ram_budget as u64)
         );
         Ok(Self {
+            cpu_layers: if cuda { 0 } else { c.n_layers },
+            gpu_layers: if cuda { c.n_layers } else { 0 },
+            weights_cpu_bytes: if cuda { 0 } else { model_file },
             gpu_split: if cuda {
                 crate::options::GpuSplit::Layer
             } else {
@@ -218,6 +224,12 @@ impl MemoryPlan {
             self.ram_kv_layers,
             self.attention_block_size,
             self.gpu_split
+        );
+        eprintln!(
+            "  Compute layers: CPU={} GPU={}; CPU weights {}",
+            self.cpu_layers,
+            self.gpu_layers,
+            human_bytes(self.weights_cpu_bytes as u64)
         );
         for d in &self.devices {
             eprintln!(

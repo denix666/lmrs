@@ -16,6 +16,7 @@ mod hybrid;
 mod kernels;
 mod memory;
 mod model;
+mod optimize;
 mod options;
 mod parser;
 #[cfg(any(feature = "cuda", test))]
@@ -53,6 +54,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Internal isolated optimization worker (JSON request/result on stdio)
+    #[command(hide = true)]
+    OptimizeProbe,
     /// Detect hardware and show recommended models
     Detect {
         /// Context size to use for memory estimates
@@ -79,7 +83,7 @@ enum Commands {
     /// Select a model (downloading if needed), save config and start the server
     Run {
         /// Catalog model id
-        #[arg(value_name = "MODEL", conflicts_with_all = ["model", "select_model"])]
+        #[arg(value_name = "MODEL", conflicts_with_all = ["model", "select_model", "optimize"])]
         selection: String,
         #[command(flatten)]
         options: ServerArgs,
@@ -123,6 +127,7 @@ fn main() -> Result<()> {
         return startup::run(cli.server);
     };
     match command {
+        Commands::OptimizeProbe => optimize::probe(),
         Commands::Detect { ctx_size, slots } => cmd_detect(ctx_size, slots),
         Commands::Models { ctx_size, slots } => cmd_models(ctx_size, slots),
         Commands::Pull { model } => cmd_pull(&model),
@@ -371,6 +376,24 @@ fn cmd_tokenize(model: &str, text: &str) -> Result<()> {
 mod cli_tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn optimize_is_explicit_and_rejects_manual_compute_overrides() {
+        let cli =
+            Cli::try_parse_from(["lmrs", "--optimize", "--ctx-size", "32k", "--port", "9090"])
+                .unwrap();
+        assert!(cli.server.optimize);
+        assert_eq!(cli.server.ctx_size, Some(32768));
+        for arguments in [
+            vec!["lmrs", "--optimize", "--backend", "cpu"],
+            vec!["lmrs", "--optimize", "--threads", "2"],
+            vec!["lmrs", "--optimize", "--memory-plan"],
+            vec!["lmrs", "--optimize", "--model", "example"],
+            vec!["lmrs", "run", "example", "--optimize"],
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+    }
 
     #[test]
     fn default_serve_and_run_parse_consistent_server_options() {

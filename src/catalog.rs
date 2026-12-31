@@ -86,7 +86,7 @@ pub const CATALOG: &[ModelSpec] = &[
         head_dim: 128,
         context: 40960,
         license: "Apache-2.0",
-        description: "Best balance for this class of hardware: strong tool use at high speed",
+        description: "Compact 4B dense text model with thinking and tool-call templates",
     },
     ModelSpec {
         id: "qwen3-4b-q8_0",
@@ -104,7 +104,7 @@ pub const CATALOG: &[ModelSpec] = &[
         head_dim: 128,
         context: 40960,
         license: "Apache-2.0",
-        description: "Higher-fidelity 4B, about 1.7x slower than Q4_K_M",
+        description: "Higher-precision 4B weights; benchmark against Q4_K_M on the target hardware",
     },
     ModelSpec {
         id: "qwen3-8b-q4_k_m",
@@ -122,7 +122,7 @@ pub const CATALOG: &[ModelSpec] = &[
         head_dim: 128,
         context: 40960,
         license: "Apache-2.0",
-        description: "Smarter 8B; needs ~8-10 GB RAM, slower than 15 tok/s on 6-core CPUs",
+        description: "8B dense text model; memory and throughput depend on context and placement",
     },
     ModelSpec {
         id: "qwen3-8b-q8_0",
@@ -158,7 +158,7 @@ pub const CATALOG: &[ModelSpec] = &[
         head_dim: 128,
         context: 40960,
         license: "Apache-2.0",
-        description: "14B quality for machines with >= 16 GB RAM and fast memory bandwidth",
+        description: "Larger 14B dense model; use exact memory planning and measured throughput",
     },
     ModelSpec {
         id: "qwen3-32b-q4_k_m",
@@ -176,7 +176,7 @@ pub const CATALOG: &[ModelSpec] = &[
         head_dim: 128,
         context: 40960,
         license: "Apache-2.0",
-        description: "32B dense; ~24 GB RAM with 2 slots at 4k context, slow on laptop CPUs",
+        description: "32B dense model for high-capacity CPU/GPU configurations",
     },
     ModelSpec {
         id: "qwen3.5-2b-q4_k_m",
@@ -195,6 +195,24 @@ pub const CATALOG: &[ModelSpec] = &[
         context: 262144,
         license: "Apache-2.0",
         description: "CPU/CUDA text/tools; dense hybrid DeltaNet with compact attention KV",
+    },
+    ModelSpec {
+        id: "qwen3.5-9b-q4_k_m",
+        name: "Qwen3.5 9B (Q4_K_M)",
+        repo: "unsloth/Qwen3.5-9B-GGUF",
+        filename: "Qwen3.5-9B-Q4_K_M.gguf",
+        quant: "Q4_K_M",
+        size_bytes: 5_680_522_464,
+        params_b: 9.0,
+        n_layers: 32,
+        recurrent_layers: 24,
+        recurrent_state_bytes: 24 * (32 * 128 * 128 + 8192 * 3) * 4,
+        cpu_only: false,
+        n_kv_heads: 4,
+        head_dim: 256,
+        context: 262144,
+        license: "Apache-2.0",
+        description: "Dense hybrid text/tools model; native weights and mixed CPU/GPU placement",
     },
     ModelSpec {
         id: "qwen3.6-35b-a3b-q8_0",
@@ -230,7 +248,7 @@ pub const CATALOG: &[ModelSpec] = &[
         head_dim: 256,
         context: 262144,
         license: "Apache-2.0",
-        description: "Hybrid MoE; compact CPU weights, CUDA expands Q4/Q6 matrices to FP16",
+        description: "Hybrid MoE with native K-quant weights; experimental trained-model support",
     },
 ];
 
@@ -267,7 +285,7 @@ pub fn estimate_with_options(
     o: &crate::options::ContextOptions,
     gpu_free: Option<u64>,
 ) -> (u64, u64) {
-    use crate::options::{GpuWeightType, KvType};
+    use crate::options::{GpuLayerPolicy, GpuLayers, GpuWeightType, KvType};
     let cuda = gpu_free.is_some();
     let kind = o.kv_cache_type.resolved(cuda);
     let row = kind.row_bytes(spec.head_dim).unwrap_or(usize::MAX) as u64;
@@ -297,6 +315,45 @@ pub fn estimate_with_options(
         } else {
             (spec.params_b as f64 * 2e9) as u64
         };
+        if o.gpu_layers != GpuLayers::default() {
+            let mut resident = o.clone();
+            resident.gpu_layers = GpuLayers::default();
+            let full = estimate_with_options(spec, ctx, slots, &resident, gpu_free);
+            let layers = match o.gpu_layers {
+                GpuLayers::Count(n) if n > 0 && n <= spec.n_layers => n as u64,
+                GpuLayers::Policy(GpuLayerPolicy::Auto) if full.0 <= cap => return full,
+                GpuLayers::Policy(GpuLayerPolicy::Auto) => {
+                    let per_layer = weights
+                        .saturating_add(kv)
+                        .saturating_add(recurrent)
+                        .div_ceil(spec.n_layers as u64)
+                        .max(1);
+                    (cap.saturating_sub(overhead) / per_layer).min(spec.n_layers as u64)
+                }
+                _ => return (u64::MAX, u64::MAX),
+            };
+            if layers == spec.n_layers as u64 {
+                return full;
+            }
+            if layers == 0 {
+                return (u64::MAX, u64::MAX);
+            }
+            // Catalog entries do not have exact tensor/end-point sizes. Reserve
+            // GPU overhead plus a layer share; conservatively budget all source
+            // weights and caches in RAM. The GGUF planner determines the split.
+            let gpu = weights
+                .saturating_add(kv)
+                .saturating_add(recurrent)
+                .div_ceil(spec.n_layers as u64)
+                .saturating_mul(layers)
+                .saturating_add(overhead);
+            let ram = spec
+                .size_bytes
+                .saturating_add(kv)
+                .saturating_add(recurrent)
+                .saturating_add(overhead.saturating_mul(2));
+            return (gpu, ram);
+        }
         let base = weights.saturating_add(overhead).saturating_add(recurrent);
         if base > cap {
             return (u64::MAX, u64::MAX);
@@ -334,6 +391,9 @@ pub fn estimate_on_devices(
 ) -> (u64, u64) {
     if devices.is_empty() {
         return estimate_with_options(spec, ctx, slots, o, None);
+    }
+    if devices.len() != 1 && o.gpu_layers != crate::options::GpuLayers::default() {
+        return (u64::MAX, u64::MAX);
     }
     if devices.len() == 1 {
         let mut options = o.clone();
@@ -399,6 +459,31 @@ pub fn recommendations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_catalog_estimate_includes_models_larger_than_vram() {
+        let model = find_model("qwen3-8b-q4_k_m").unwrap();
+        let mut options = crate::options::ContextOptions {
+            kv_cache_type: crate::options::KvType::Q8,
+            gpu_weight_type: crate::options::GpuWeightType::Native,
+            ..Default::default()
+        };
+        let free = 4 * 1024 * 1024 * 1024;
+        assert_eq!(
+            estimate_with_options(model, 8192, 1, &options, Some(free)).0,
+            u64::MAX
+        );
+        options.gpu_layers =
+            crate::options::GpuLayers::Policy(crate::options::GpuLayerPolicy::Auto);
+        let (gpu, ram) = estimate_with_options(model, 8192, 1, &options, Some(free));
+        assert!(gpu <= free && gpu > 0);
+        assert!(ram > model.size_bytes && ram < 16 * 1024 * 1024 * 1024);
+        options.gpu_layers = crate::options::GpuLayers::Count(model.n_layers + 1);
+        assert_eq!(
+            estimate_with_options(model, 8192, 1, &options, Some(free)).0,
+            u64::MAX
+        );
+    }
 
     #[test]
     fn recommendations_use_available_memory_and_include_kv() {

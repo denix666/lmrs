@@ -60,7 +60,7 @@ KV writes, head layout and elementwise operations. The engine joins its worker
 on shutdown so CUDA cleanup completes before process teardown.
 
 See [CUDA](cuda.md), [multi-GPU execution](multi-gpu.md), and
-[Pascal native-quant kernels](pascal-cuda.md#engine-changes).
+[mixed CPU/GPU execution](cpu-gpu.md).
 
 ## Source map
 
@@ -80,12 +80,14 @@ See [CUDA](cuda.md), [multi-GPU execution](multi-gpu.md), and
 | `sampler.rs` | Temperature, top-k, top-p, repetition penalty, seeded RNG. |
 | `engine.rs` | Scheduler thread: request queue, per-slot prefix reuse, chunked prefill, batched decode, cancellation. |
 | `startup.rs` | Hardware-aware first-run selection, CLI/config merging, model download and persistent server startup. |
+| `optimize.rs` | Fresh hardware-profile search, isolated benchmark workers, verified recommendations and the `--optimize` wizard. |
+| `config.rs` | Persistent settings, raw snapshots, writer locking, atomic replacement and timestamped optimization backups. |
 | `backend.rs` | Persistent compute-device selection and CUDA discovery interface. |
 | `cuda.rs` / `cuda_kernels.ptx` / `cuda_hybrid.ptx` / `cuda_quant*.ptx` | FP16/native-quant GPU inference, hybrid kernels, multi-device execution, transfers and cuBLAS integration. |
 | `server.rs` | Axum HTTP/SSE layer, OpenAI request/response mapping, streaming. |
 | `catalog.rs` / `download.rs` | Embedded model catalog, fit estimates, Hugging Face streaming download. |
-| `bench.rs` | Direct engine benchmark for prefill and decode. |
-| `hardware.rs` | CPU/RAM/GPU detection and measured memory bandwidth probe. |
+| `bench.rs` | Direct engine and optimizer benchmarks for prefill/decode, with configured slot allocation. |
+| `hardware.rs` | CPU topology, RAM/GPU detection, cgroup v2 memory limits and measured memory bandwidth. |
 
 All modules above are under [`src/`](../src/).
 
@@ -96,9 +98,10 @@ All modules above are under [`src/`](../src/).
 - CUDA supports layer, matrix-row and expert distribution. Attention/KV head
   sharding is not implemented in tensor/expert modes; use layer mode for
   distributed cache capacity. Physical multi-GPU and full trained 35B validation
-  are pending; see [multi-GPU acceptance](multi-gpu.md#hardware-acceptance-still-required)
-  and [Qwen3.6 validation status](qwen36-35b.md#validation-status).
-- Model-weight RAM offload and other GPU vendors remain future work.
+  are pending; see [multi-GPU acceptance](multi-gpu.md#hardware-acceptance-still-required).
+- [Mixed CPU/GPU execution](cpu-gpu.md) places a CPU prefix in RAM and a suffix
+  on one NVIDIA GPU. Streaming RAM-resident weights through GPU compute, mixed
+  CPU/multiple-GPU execution and other GPU vendors remain future work.
 - GPU-native quantized weights support Q4_K/Q5_K/Q6_K/Q8_0. Other GGUF matrix
   formats expand to FP16. KV offload supports F16/Q8.
 - Large-context capacity does not guarantee long-context model quality or
@@ -109,5 +112,5 @@ All modules above are under [`src/`](../src/).
   is validated against the Hugging Face `tokenizer.json` output on a diverse
   test set.
 
-See [testing](testing.md), [performance](performance.md), and the
+See [mixed-backend validation](cpu-gpu.md#validation-commands), [performance](performance.md), and the
 [project review](project-review.md) for evidence and prioritized follow-up work.

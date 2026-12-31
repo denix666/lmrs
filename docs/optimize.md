@@ -1,0 +1,177 @@
+# Automatic hardware setup
+
+[Documentation](README.md)
+
+## Start the wizard
+
+```bash
+lmrs --optimize
+```
+
+The interactive wizard builds a fresh compute profile for the current machine,
+compares actual inference measurements, recommends a model and launch settings,
+and starts the server after confirmation. No knowledge of GPU layer counts,
+KV formats or thread counts is required.
+
+Every candidate has **at least 32768 tokens (32k) of context capacity**. To
+require a larger minimum:
+
+```bash
+lmrs --optimize --ctx-size 64k
+```
+
+A smaller value is rejected. Existing context, model, backend, memory limits,
+GPU selections, slots, threads, cache formats and RoPE overrides are ignored.
+Only a valid saved API address and port are retained. `--host` and `--port`
+override those listener settings explicitly. Malformed configuration does not
+prevent optimization; its original bytes are still preserved in the backup.
+
+The wizard needs a terminal and an unused API address. If an inference server
+already owns that address, stop that instance first; see [service controls](systemd.md).
+This is checked before downloads and benchmarks. Other workloads continue to
+consume RAM/VRAM and affect which profiles fit.
+
+## What happens
+
+1. Detect the available CPU threads, physical cores, RAM and supported CUDA
+   devices. CPU topology includes multiple sockets. On Linux, cgroup v2
+   `memory.max` / `memory.high` limits and ancestor limits constrain available
+   memory; inactive file cache is treated as reclaimable. CPU thread candidates
+   are bounded by the parallelism available to the process.
+2. Form an optimistic shortlist from the supported catalog at the requested
+   context minimum. Prefer compact quantizations within a model class, and
+   include a compact baseline before larger classes. Actual tensor-based memory
+   plans determine which configurations can run.
+3. Show missing candidates and their download sizes. Downloads require approval
+   and happen only as candidates are needed. Declining uses existing model files.
+   Files with unexpected sizes are preserved rather than replaced by the wizard.
+4. Benchmark viable CPU, single-GPU and multi-GPU profiles. Each probe is a
+   separate process, with its own thread pool and CUDA allocations, and a
+   120-second limit. Failed profiles are skipped.
+5. Verify promising model classes with longer prompts before excluding smaller
+   models. Refine the best verified profile's threads, attention block size,
+   weight/KV formats, supported split modes, slots and context in two rounds,
+   combining improvements. Keep a verified fallback while testing new variants.
+6. Show the recommendation, measured rates, CPU/GPU placement, memory plan and
+   API address. Confirmation applies the profile and starts the server.
+
+`lmrs serve --optimize` uses the same workflow. Manual compute overrides and
+interactive model/backend selection flags conflict with `--optimize`; use normal
+startup for expert-controlled configurations.
+
+## Hardware and placement
+
+The search has no hostname, GPU-model-name or fixed device-ordinal presets.
+Memory budgets are derived from current free resources: 80% of available RAM,
+and free VRAM minus the larger of 10% or 128 MiB per GPU. The regular planner
+also accounts for workspace, caches, checkpoints and device overhead.
+
+Candidates include:
+
+- CPU execution, including scalar fallback where the optimized CPU instructions
+  are unavailable.
+- Each usable NVIDIA GPU individually, with full or mixed CPU/GPU layer
+  placement and resident or RAM-staged attention KV.
+- Capacity-ordered GPU groups and non-prefix pairs among up to eight cards;
+  layer, tensor and applicable expert execution use the existing per-device
+  planner. Each GPU's own budget is enforced independently.
+
+The first measured model calibrates individual GPU performance. Those measured
+rates guide the representative layouts tested for larger models. Multi-GPU
+CPU-prefix execution is not an implemented engine mode; mixed CPU/GPU uses one
+GPU, while multi-GPU candidates keep all model layers on GPUs.
+
+CUDA discovery/library failure leaves CPU candidates available. GPUs outside
+the existing CUDA backend's support do not become accelerators through this
+wizard. Changing hardware or competing workloads warrants a new optimization.
+
+## Meaning of “optimal”
+
+The default policy targets an interactive balance:
+
+- At least **5 decode tok/s** and **20 prefill tok/s** on control prompts.
+- Among verified profiles meeting both targets, prefer the larger catalog model
+  class. Parameter count is a capability heuristic, not a measured intelligence
+  score or a guarantee of reliable tool use.
+- Within a class, minimize an estimated 512-input / 64-output response cost.
+  Q8 KV has a small policy penalty so F16 is preferred unless compact KV provides
+  a meaningful performance benefit. Nearly tied profiles may favor more context
+  or an extra slot.
+- If no verified profile reaches the speed targets, recommend the fastest viable verified
+  option and explicitly report that the targets were not met.
+
+The search is bounded, with a baseline allowance of 64 probes and additional
+allowance for larger model/GPU inventories. It considers representative layouts rather than all
+possible device subsets and settings. Initial probes request roughly 128 prompt
+tokens, and final verification requests roughly 512; actual encoded lengths and
+decode counts are recorded. All configured KV slots are allocated, while one
+interactive request is timed. The full maximum context is not filled by these
+benchmarks, so long-history latency and concurrent throughput may differ.
+
+This chooses the best verified profile within the search and its policy. It
+does not establish a universal optimum or evaluate broad language/agent quality.
+See [performance](performance.md) for the distinction between capacity,
+throughput and useful task completion.
+
+## Configuration backup and application
+
+After final confirmation, normal startup reserves the endpoint, loads the model
+and prepares the inference engine. Only then is the configuration committed.
+If the old file exists, its exact contents, including comments or malformed data,
+are saved next to it as:
+
+```text
+config.bak_2026-12-31_12-30-00.000+0200
+```
+
+The timestamp uses the machine's local timezone and includes its UTC offset
+(Europe/Vilnius in the local validation environment). Collisions receive a
+numeric suffix; existing backups are never overwritten. A common exclusive writer lock,
+exclusive temporary files, data synchronization and atomic replacement protect
+the update. Configuration symlinks retain their target relationship.
+
+If the configuration changes during optimization, the commit is refused rather
+than overwriting the concurrent edit. Cancellation, failed measurements, an
+occupied endpoint or a model initialization error leaves the old configuration
+in place. Failure to create a durable backup prevents replacement. An I/O error
+after the atomic commit is reported with the installed state; the backup remains
+available for recovery.
+
+A timestamped `optimization_*.json` report records hardware, candidates,
+measurements, failed trials and the selected settings. A report may remain if
+later startup fails; it is a measurement record, not evidence that a configuration
+was committed. Subsequent ordinary launches use the saved profile directly.
+
+To restore an earlier profile, stop the server and copy the chosen `config.bak_*`
+over `config.toml`, then start the server normally.
+
+## Validation
+
+The CPU-only and CPU/CUDA builds each passed 69 ordinary tests. Optimizer-specific
+checks cover CPU-only/low-memory cases, nonzero GPU ordinals, asymmetric GPU
+capacities, multi-GPU mode generation, measured GPU calibration, the 32k floor,
+longer-prompt fallback selection, cancellation, raw backups, timestamp collisions,
+concurrent configuration edits, writer locks and configuration symlinks. Linux
+resource tests cover multiple CPU sockets and hierarchical cgroup v2 memory limits.
+
+A full terminal-driven run on an i7-10850H and Quadro P620 used existing local
+models and declined additional downloads. The starting test config deliberately
+contained an invalid backend, a missing model, 128-token context, 99 threads,
+99 slots and a 1 MiB GPU limit. Those compute settings did not constrain the search.
+Below-32k requests and cancellation preserved the file without creating a backup.
+
+The successful run completed 28 short/long benchmark trials. It selected
+Qwen3.5-2B Q4_K_M with 131072-token capacity, one slot, six CPU threads, native
+weights, F16 KV and 4096-token attention blocks. All 24 layers stayed on GPU.
+Conservative control-prompt rates were 129.6 prefill tok/s and 11.79 decode tok/s;
+planned memory was 925.85 MiB RAM and 3.08 GiB VRAM.
+
+The old test configuration was backed up byte-for-byte under `config.bak_*`, its
+listener settings were retained, and the resulting server passed an HTTP arithmetic
+check. All recorded benchmark capacities were at least 32768 tokens. A regression
+ensures multiple slower variants of a larger model cannot hide a verified faster
+fallback when longer-prompt measurements miss the speed targets.
+
+This is one-machine physical acceptance, not a universal preset or a filled-128k
+quality/throughput test. Physical optimizer acceptance on multiple GPUs remains
+pending; multi-device profile generation and budgeting have deterministic tests.

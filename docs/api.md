@@ -38,6 +38,10 @@ context, attention factor) and `memory` (resolved formats, budgets, required
 RAM/VRAM, per-device placement, recurrent state and attention block size), plus
 the GGUF `architecture`.
 
+Mixed CPU/GPU execution reports `backend: "hybrid"`. Memory metadata includes
+`cpu_layers`, `gpu_layers` and `weights_cpu_bytes` alongside the existing GPU
+weight/cache accounting; see [Mixed CPU/GPU](cpu-gpu.md).
+
 ## `GET /v1/models`
 
 OpenAI-style model list containing the loaded model and its configured

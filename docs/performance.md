@@ -19,6 +19,53 @@ The benchmark sizes its KV cache from the encoded prompt length. Its decode
 rate counts decode forward passes, excluding the first token sampled from
 prefill logits.
 
+## Qwen3.5-9B on a Quadro P620
+
+The pinned [Qwen3.5-9B Q4_K_M artifact](models.md#qwen35-9b-q4_k_m) was tested on
+an i7-10850H with a 4 GiB Quadro P620 and about 31 GiB system RAM. The existing
+inference service was temporarily stopped for these sequential runs and restored
+afterward. Both backends used F16 KV, six CPU threads, one slot, 16384-token
+capacity and 4096-token attention blocks. GPU weights used native storage.
+Automatic placement selected 14 CPU / 18 GPU layers.
+
+| Encoded prompt tokens | CPU prefill tok/s | Mixed prefill tok/s | CPU decode tok/s | Mixed decode tok/s | Decode steps |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 159 | 8.4 | 14.1 | 1.61 | 2.30 | 50 |
+| 589 | 10.3 | 17.1 | 1.59 | 2.11 | 31 |
+
+The short run requested up to 64 generated tokens and stopped at EOS. The
+longer run requested 32 tokens. Decode counts exclude the first token sampled
+from prefill. These are single-run observations; they do not establish latency
+for a full OpenCode agent prompt or throughput across the full context window.
+
+The 16k mixed plan reserved 4.23 GiB RAM and 3.87 GiB VRAM. A separate HTTP run
+successfully loaded 45000-token capacity and two slots, selecting 21 CPU / 11 GPU
+layers with plans of 6.83 GiB RAM and 3.88 GiB VRAM. These are planning estimates,
+not measured peak RSS/VRAM. Fully GPU-resident placement was rejected on the P620.
+
+### Correctness and tool-use observations
+
+- Seven trained-model CPU/mixed comparisons, including teacher-forced decode
+  and next-user checkpoint replay, passed. Maximum observed logit error was
+  `0.025124`, RMSE `0.003115`, and probability total variation `0.000626`.
+- HTTP arithmetic, SSE, exact-prefix reuse and ordinary dialogue continuation
+  passed. Exact repeats reused 134/135 prompt tokens, the next user turn reused
+  131/163, and a turn after a weather-tool round trip reused 281/383.
+- Three short Russian capital questions returned Vilnius, Riga and Tallinn
+  correctly. These are smoke observations, not a factual-accuracy benchmark.
+- Direct function calling passed the controlled weather-tool call/result test.
+- **Code Mode failed both short controlled checks.** The model used
+  `require("tools.gridcraft")` during discovery and `require('gridcraft')` after
+  an explicit import error, despite instructions that imports are unavailable.
+  Those generated programs were inspected, not executed; no GridCraft workbook
+  was changed. A larger model did not resolve this specific tool-use problem.
+
+At 45000-token capacity and two slots, the cold 135-token arithmetic request
+took 14.01 seconds, its exact SSE repeat 1.76 seconds, and the next user turn
+9.85 seconds. The larger model is usable locally but materially slower than the
+existing 2B GPU deployment. Its capacity and numerical checks do not establish
+reliable autonomous behavior in a full agent workflow.
+
 ## CUDA on NVIDIA Tesla T4 (FP16 baseline)
 
 Measured before the long-context/Q8/offload changes on a Tesla T4 (16 GB class), driver 535.274.02, CUDA 12.0, with a

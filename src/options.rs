@@ -69,6 +69,40 @@ pub enum GpuSplit {
     Expert,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuLayerPolicy {
+    All,
+    Auto,
+}
+
+/// A positive GPU suffix length, or a named placement policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GpuLayers {
+    Count(usize),
+    Policy(GpuLayerPolicy),
+}
+
+impl Default for GpuLayers {
+    fn default() -> Self {
+        Self::Policy(GpuLayerPolicy::All)
+    }
+}
+
+pub fn parse_gpu_layers(text: &str) -> std::result::Result<GpuLayers, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "all" => Ok(GpuLayers::Policy(GpuLayerPolicy::All)),
+        "auto" => Ok(GpuLayers::Policy(GpuLayerPolicy::Auto)),
+        number => number
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
+            .map(GpuLayers::Count)
+            .ok_or_else(|| "expected all, auto, or a positive GPU layer count; use --backend cpu for CPU-only inference".into()),
+    }
+}
+
 pub fn parse_gpu_devices(text: &str) -> std::result::Result<String, String> {
     if text.trim().eq_ignore_ascii_case("auto") {
         return Ok("auto".into());
@@ -150,6 +184,7 @@ pub fn parse_gpu_values(text: &str) -> std::result::Result<GpuValues, String> {
 #[serde(default)]
 pub struct ContextOptions {
     pub gpu_split: GpuSplit,
+    pub gpu_layers: GpuLayers,
     pub gpu_devices: Option<String>,
     pub gpu_memory_mib_per_device: Vec<usize>,
     pub gpu_layer_split: Vec<usize>,
@@ -172,6 +207,7 @@ impl Default for ContextOptions {
     fn default() -> Self {
         Self {
             gpu_split: GpuSplit::Auto,
+            gpu_layers: GpuLayers::default(),
             gpu_devices: None,
             gpu_memory_mib_per_device: Vec::new(),
             gpu_layer_split: Vec::new(),
@@ -194,6 +230,17 @@ impl Default for ContextOptions {
 
 impl ContextOptions {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !matches!(self.gpu_layers, GpuLayers::Count(0)),
+            "gpu_layers must be positive; use the CPU backend for CPU-only inference"
+        );
+        if self.gpu_layers != GpuLayers::default() {
+            ensure!(
+                matches!(self.gpu_split, GpuSplit::Auto | GpuSplit::Layer)
+                    && self.gpu_layer_split.is_empty(),
+                "mixed CPU/GPU placement requires auto/layer splitting without gpu_layer_split"
+            );
+        }
         ensure!(
             self.gpu_layer_split.is_empty()
                 || matches!(self.gpu_split, GpuSplit::Auto | GpuSplit::Layer),
@@ -272,6 +319,9 @@ pub struct ContextArgs {
     /// Distribute layer ranges, matrix rows, or MoE experts across GPUs
     #[arg(long, value_enum)]
     pub gpu_split: Option<GpuSplit>,
+    /// GPU suffix layers: all (default), auto-fit, or a positive count; CPU runs the prefix
+    #[arg(long, value_parser = parse_gpu_layers)]
+    pub gpu_layers: Option<GpuLayers>,
     /// CUDA ordinals sharing one model: auto uses all supported GPUs
     #[arg(long,value_parser=parse_gpu_devices,conflicts_with="gpu_device")]
     pub gpu_devices: Option<String>,
@@ -330,6 +380,7 @@ impl ContextArgs {
         macro_rules! copy { ($($f:ident),*) => { $(if let Some(v) = self.$f { options.$f = v; })* }; }
         copy!(
             gpu_split,
+            gpu_layers,
             gpu_transfer,
             rope_scaling,
             yarn_beta_fast,

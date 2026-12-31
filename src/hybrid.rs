@@ -587,6 +587,36 @@ impl HybridWeights {
         groups: &[ForwardGroup],
         want: &[bool],
     ) -> Result<Vec<Option<Vec<f32>>>> {
+        let hidden = self.forward_layers(model, caches, groups, self.layers.len())?;
+        let mut out = Vec::with_capacity(groups.len());
+        let mut end = 0;
+        for (group, &wanted) in groups.iter().zip(want) {
+            end += group.tokens.len();
+            out.push(if wanted {
+                let norm = rmsnorm(&hidden[end - 1], &model.output_norm, model.cfg.rms_eps);
+                Some(model.matvec(model.output.as_ref().unwrap_or(&model.token_embd), &norm))
+            } else {
+                None
+            });
+        }
+        ensure!(
+            out.iter().flatten().flatten().all(|v| v.is_finite()),
+            "hybrid CPU inference produced non-finite logits"
+        );
+        Ok(out)
+    }
+
+    pub(crate) fn forward_layers(
+        &self,
+        model: &Model,
+        caches: &mut [KvCache],
+        groups: &[ForwardGroup],
+        layer_count: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        ensure!(
+            layer_count <= self.layers.len(),
+            "CPU hybrid layer range out of bounds"
+        );
         let c = &model.cfg;
         let mut hidden = Vec::new();
         let mut positions = Vec::new();
@@ -610,7 +640,7 @@ impl HybridWeights {
             spans.push(begin..hidden.len());
         }
         let (cos, sin) = model.rope.batch(&positions);
-        for (li, layer) in self.layers.iter().enumerate() {
+        for (li, layer) in self.layers.iter().take(layer_count).enumerate() {
             let norm: Vec<_> = hidden
                 .iter()
                 .map(|h| rmsnorm(h, &layer.attn_norm, c.rms_eps))
@@ -710,22 +740,11 @@ impl HybridWeights {
                 }
             }
         }
-        let mut out = Vec::with_capacity(groups.len());
-        for ((group, span), &wanted) in groups.iter().zip(&spans).zip(want) {
+        for group in groups {
             caches[group.slot].hybrid.as_mut().unwrap().position =
                 group.start_pos + group.tokens.len();
-            out.push(if wanted {
-                let norm = rmsnorm(&hidden[span.end - 1], &model.output_norm, c.rms_eps);
-                Some(model.matvec(model.output.as_ref().unwrap_or(&model.token_embd), &norm))
-            } else {
-                None
-            });
         }
-        ensure!(
-            out.iter().flatten().flatten().all(|v| v.is_finite()),
-            "hybrid CPU inference produced non-finite logits"
-        );
-        Ok(out)
+        Ok(hidden)
     }
 }
 

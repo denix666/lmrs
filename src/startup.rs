@@ -16,6 +16,9 @@ use std::time::Instant;
 
 #[derive(Args, Debug, Default)]
 pub struct ServerArgs {
+    /// Find and benchmark a fresh hardware profile (minimum 32k), back up config and start
+    #[arg(long, conflicts_with_all = ["memory_plan", "select_model", "select_backend", "model", "backend", "gpu_device", "gpu_devices", "gpu_split", "gpu_layers", "gpu_memory_mib_per_device", "gpu_layer_split", "gpu_transfer", "rope_scaling", "rope_factor", "rope_original_ctx", "yarn_beta_fast", "yarn_beta_slow", "yarn_attention_factor", "kv_cache_type", "gpu_weight_type", "ram_offload", "no_ram_offload", "gpu_memory_mib", "ram_memory_mib", "attention_block_size", "slots", "threads", "thinking", "no_thinking"])]
+    pub optimize: bool,
     /// Print a capacity plan without allocating caches, saving config or serving
     #[arg(long)]
     pub memory_plan: bool,
@@ -105,7 +108,12 @@ impl ServerArgs {
 
 pub fn run(args: ServerArgs) -> Result<()> {
     let plan_only = args.memory_plan;
-    let mut cfg = args.apply(Config::load()?);
+    let (mut cfg, optimized_snapshot) = if args.optimize {
+        let result = crate::optimize::run(&args)?;
+        (result.config, Some(result.snapshot))
+    } else {
+        (args.apply(Config::load()?), None)
+    };
     cfg.validate()?;
     let models_dir = config::ensure_models_dir()?;
     let hw = Hardware::detect();
@@ -131,116 +139,19 @@ pub fn run(args: ServerArgs) -> Result<()> {
                 "no model selected; run lmrs in a terminal to choose one, or pass --model <id> (see `lmrs models`)"
             );
         }
-        let ram_budget = cfg
-            .context
-            .ram_memory_mib
-            .map(|m| {
-                (m as u64)
-                    .saturating_mul(1024 * 1024)
-                    .min(hw.mem_available_bytes)
-            })
-            .unwrap_or(hw.mem_available_bytes * 9 / 10);
-        let gpu_budget = if gpus.is_empty() {
-            None
-        } else {
-            Some(
-                gpus.iter()
-                    .enumerate()
-                    .map(|(i, g)| {
-                        cfg.context
-                            .gpu_memory_mib_per_device
-                            .get(i)
-                            .copied()
-                            .or(cfg.context.gpu_memory_mib)
-                            .map(|m| {
-                                (m as u64)
-                                    .saturating_mul(1024 * 1024)
-                                    .min(g.free_bytes as u64)
-                            })
-                            .unwrap_or(g.free_bytes as u64)
-                    })
-                    .fold(0u64, u64::saturating_add),
-            )
-        };
-        let candidates: Vec<_> = if let Some(gpu_budget) = gpu_budget {
-            catalog::CATALOG
-                .iter()
-                .filter(|m| {
-                    if m.cpu_only {
-                        return false;
-                    }
-                    let (vram, ram) = catalog::estimate_on_devices(
-                        m,
-                        cfg.ctx_size,
-                        cfg.slots,
-                        &cfg.context,
-                        &gpus,
-                    );
-                    vram <= gpu_budget && ram <= ram_budget
-                })
-                .collect()
-        } else {
-            catalog::CATALOG
-                .iter()
-                .filter(|m| {
-                    catalog::estimate_with_options(m, cfg.ctx_size, cfg.slots, &cfg.context, None).1
-                        <= ram_budget
-                })
-                .collect()
-        };
-        let choices = candidates;
-        if choices.is_empty() {
-            bail!(
-                "no catalog model fits the available memory at ctx={} and slots={}; reduce --ctx-size or --slots",
-                cfg.ctx_size,
-                cfg.slots
-            );
-        }
-        eprintln!(
-            "\nRecommended {:?} models (context {}, {} slot(s)):",
-            cfg.backend, cfg.ctx_size, cfg.slots
-        );
-        for (i, spec) in choices.iter().enumerate() {
-            let estimates =
-                catalog::estimate_on_devices(spec, cfg.ctx_size, cfg.slots, &cfg.context, &gpus);
-            let memory = if !gpus.is_empty() {
-                estimates.0
-            } else {
-                estimates.1
-            };
-            let speed = if !gpus.is_empty() {
-                format!("CUDA; RAM {}", human_bytes(estimates.1))
-            } else if spec.cpu_only {
-                "CPU hybrid; benchmark for throughput".to_string()
-            } else if spec.recurrent_layers > 0 {
-                "Hybrid model; benchmark for throughput".to_string()
-            } else {
-                format!("~{:.1} tok/s", hw.est_tokens_per_sec(spec.size_bytes))
-            };
-            eprintln!(
-                "  {}. {:<20} disk {:>10}, {} {:>10}, {}{}",
-                i + 1,
-                spec.id,
-                human_bytes(spec.size_bytes),
-                if !gpus.is_empty() { "VRAM" } else { "RAM" },
-                human_bytes(memory),
-                speed,
-                if download::is_downloaded(spec, &models_dir) {
-                    " (downloaded)"
-                } else {
-                    ""
-                }
-            );
-        }
-        if gpus.is_empty() {
-            eprintln!(
-                "Speed estimates are for short-context decode; longer prompts take more time."
-            );
-        }
+        let entries = model_choices(&cfg, &hw, &gpus, &models_dir);
+        print_model_choices(&mut io::stderr().lock(), &cfg, &entries)?;
+        let default = entries.iter().position(|entry| entry.fit.recommended());
+        let choices = entries.iter().map(|entry| entry.spec).collect::<Vec<_>>();
         cfg.model = Some(
-            choose_model(&mut io::stdin().lock(), &mut io::stderr().lock(), &choices)?
-                .id
-                .to_string(),
+            choose_model(
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+                &choices,
+                default,
+            )?
+            .id
+            .to_string(),
         );
     }
 
@@ -267,7 +178,15 @@ pub fn run(args: ServerArgs) -> Result<()> {
         );
         (path, model_id)
     };
-    rt.block_on(start(&path, &model_id, cfg, &hw, &gpus, plan_only))
+    rt.block_on(start(
+        &path,
+        &model_id,
+        cfg,
+        &hw,
+        &gpus,
+        plan_only,
+        optimized_snapshot,
+    ))
 }
 
 fn select_backend(cfg: &mut Config) -> Result<Vec<GpuInfo>> {
@@ -387,13 +306,218 @@ fn choose_devices<'a>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ModelFit {
+    Exact,
+    Estimated,
+    NeedsPlanning,
+    Unavailable,
+}
+
+impl ModelFit {
+    fn recommended(self) -> bool {
+        matches!(self, Self::Exact | Self::Estimated)
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "fits: exact plan",
+            Self::Estimated => "fits: estimate",
+            Self::NeedsPlanning => "needs planning",
+            Self::Unavailable => "unavailable with current settings",
+        }
+    }
+}
+
+struct ModelChoice<'a> {
+    spec: &'a ModelSpec,
+    fit: ModelFit,
+    memory: Option<(u64, u64)>,
+    detail: String,
+    downloaded: bool,
+}
+
+fn model_choices(
+    cfg: &Config,
+    hw: &Hardware,
+    gpus: &[GpuInfo],
+    models_dir: &Path,
+) -> Vec<ModelChoice<'static>> {
+    let mut entries = catalog::CATALOG
+        .iter()
+        .map(|spec| {
+            let path = config::model_path(models_dir, spec.id);
+            let local = download::is_downloaded(spec, models_dir).then_some(path.as_path());
+            model_choice(spec, cfg, hw, gpus, local)
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.fit);
+    entries
+}
+
+fn model_choice<'a>(
+    spec: &'a ModelSpec,
+    cfg: &Config,
+    hw: &Hardware,
+    gpus: &[GpuInfo],
+    local: Option<&Path>,
+) -> ModelChoice<'a> {
+    if let Some(path) = local {
+        let mut options = cfg.context.clone();
+        if !gpus.is_empty() {
+            options.gpu_devices = Some(
+                gpus.iter()
+                    .map(|g| g.index.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        let plan = Model::open_with_options(path, cfg.ctx_size, options)
+            .and_then(|model| model.estimate_memory(cfg.backend, cfg.gpu_device, cfg.slots));
+        return match plan {
+            Ok(plan) => ModelChoice {
+                spec,
+                fit: ModelFit::Exact,
+                memory: Some((
+                    plan.required_gpu_bytes as u64,
+                    plan.required_ram_bytes as u64,
+                )),
+                detail: format!("CPU {} / GPU {} layers", plan.cpu_layers, plan.gpu_layers),
+                downloaded: true,
+            },
+            Err(error) => ModelChoice {
+                spec,
+                fit: ModelFit::Unavailable,
+                memory: None,
+                detail: format!("{error:#}"),
+                downloaded: true,
+            },
+        };
+    }
+    let ram_budget = cfg
+        .context
+        .ram_memory_mib
+        .map(|m| {
+            (m as u64)
+                .saturating_mul(1024 * 1024)
+                .min(hw.mem_available_bytes)
+        })
+        .unwrap_or(hw.mem_available_bytes * 9 / 10);
+    let gpu_budget = gpus
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            cfg.context
+                .gpu_memory_mib_per_device
+                .get(i)
+                .copied()
+                .or(cfg.context.gpu_memory_mib)
+                .map(|m| {
+                    (m as u64)
+                        .saturating_mul(1024 * 1024)
+                        .min(g.free_bytes as u64)
+                })
+                .unwrap_or(g.free_bytes as u64)
+        })
+        .fold(0u64, u64::saturating_add);
+    let (gpu, ram) =
+        catalog::estimate_on_devices(spec, cfg.ctx_size, cfg.slots, &cfg.context, gpus);
+    let fits = gpu <= gpu_budget && ram <= ram_budget;
+    let memory = (gpu != u64::MAX && ram != u64::MAX).then_some((gpu, ram));
+    let detail = if fits {
+        "Catalog estimate; exact tensor plan runs after download".to_string()
+    } else if memory.is_none() {
+        "No fitting catalog estimate; review backend/layer/KV settings and run an exact plan"
+            .to_string()
+    } else {
+        let mut limits = Vec::new();
+        if gpu > gpu_budget {
+            limits.push(format!("VRAM budget {}", human_bytes(gpu_budget)));
+        }
+        if ram > ram_budget {
+            limits.push(format!("RAM budget {}", human_bytes(ram_budget)));
+        }
+        format!(
+            "Estimate exceeds {}; review context/slots/KV or free memory",
+            limits.join(" and ")
+        )
+    };
+    ModelChoice {
+        spec,
+        fit: if fits {
+            ModelFit::Estimated
+        } else {
+            ModelFit::NeedsPlanning
+        },
+        memory,
+        detail,
+        downloaded: false,
+    }
+}
+
+fn print_model_choices(
+    output: &mut impl Write,
+    cfg: &Config,
+    entries: &[ModelChoice<'_>],
+) -> Result<()> {
+    writeln!(
+        output,
+        "\nModel catalog for {:?} (context {}, {} slot(s)):",
+        cfg.backend, cfg.ctx_size, cfg.slots
+    )?;
+    writeln!(
+        output,
+        "Memory checks use currently free RAM/VRAM; other running servers consume this memory."
+    )?;
+    for (i, entry) in entries.iter().enumerate() {
+        writeln!(
+            output,
+            "  {}. {} [{}]{}",
+            i + 1,
+            entry.spec.id,
+            entry.fit.label(),
+            if entry.downloaded {
+                " (downloaded)"
+            } else {
+                ""
+            }
+        )?;
+        write!(output, "     disk {}", human_bytes(entry.spec.size_bytes))?;
+        if let Some((gpu, ram)) = entry.memory {
+            write!(
+                output,
+                "; RAM {}; VRAM {}",
+                human_bytes(ram),
+                human_bytes(gpu)
+            )?;
+        }
+        writeln!(output, "; {}", entry.detail)?;
+    }
+    writeln!(
+        output,
+        "All catalog entries are shown. Estimated/review entries need an exact plan; context and slots are not changed automatically."
+    )?;
+    Ok(())
+}
+
 fn choose_model<'a>(
     input: &mut impl BufRead,
     output: &mut impl Write,
     choices: &[&'a ModelSpec],
+    default: Option<usize>,
 ) -> Result<&'a ModelSpec> {
     loop {
-        write!(output, "Select a model [1] (number or id, q to cancel): ")?;
+        if let Some(index) = default {
+            write!(
+                output,
+                "Select a model [{}] (number or id, q to cancel): ",
+                index + 1
+            )?;
+        } else {
+            write!(
+                output,
+                "Select a model (number or id, q to cancel; no recommendation fits): "
+            )?;
+        }
         output.flush()?;
         let mut line = String::new();
         if input.read_line(&mut line)? == 0 || matches!(line.trim(), "q" | "quit") {
@@ -401,7 +525,7 @@ fn choose_model<'a>(
         }
         let selection = line.trim();
         let model = if selection.is_empty() {
-            choices.first().copied()
+            default.and_then(|index| choices.get(index).copied())
         } else if let Ok(number) = selection.parse::<usize>() {
             number.checked_sub(1).and_then(|i| choices.get(i)).copied()
         } else {
@@ -425,6 +549,7 @@ async fn start(
     hw: &Hardware,
     selected_gpus: &[GpuInfo],
     plan_only: bool,
+    optimized_snapshot: Option<crate::config::ConfigSnapshot>,
 ) -> Result<()> {
     // Reserve the endpoint before allocating model/KV memory. Failed startup
     // must not replace a previously working configuration.
@@ -522,7 +647,13 @@ async fn start(
         );
     }
     let engine = engine::spawn_engine(model, model_id.to_string(), cfg.slots, threads)?;
-    cfg.save()?;
+    if let Some(snapshot) = &optimized_snapshot {
+        if let Some(backup) = cfg.save_optimized(snapshot)? {
+            eprintln!("Previous configuration backed up to {}", backup.display());
+        }
+    } else {
+        cfg.save()?;
+    }
     eprintln!(
         "Saved configuration to {}",
         config::config_path()?.display()
@@ -617,18 +748,86 @@ mod tests {
     }
 
     #[test]
+    fn model_menu_keeps_large_candidates_and_requires_explicit_unrecommended_selection() {
+        let mut hw = Hardware::detect();
+        hw.mem_available_bytes = 512 * 1024 * 1024;
+        let cfg = Config {
+            backend: Backend::Cpu,
+            ctx_size: 45000,
+            slots: 2,
+            ..Default::default()
+        };
+        let fixture = crate::test_fixture::hybrid_dense_model(true);
+        let absent_models = fixture.with_extension("absent-models");
+        let entries = model_choices(&cfg, &hw, &[], &absent_models);
+        assert_eq!(entries.len(), catalog::CATALOG.len());
+        assert!(entries.iter().all(|entry| !entry.fit.recommended()));
+        let mut output = Vec::new();
+        print_model_choices(&mut output, &cfg, &entries).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        for spec in catalog::CATALOG {
+            assert!(text.contains(spec.id), "missing {}", spec.id);
+        }
+        assert!(text.contains("needs planning") && text.contains("RAM budget"));
+        let choices = entries.iter().map(|entry| entry.spec).collect::<Vec<_>>();
+        let selected = choose_model(
+            &mut "\nqwen3.5-9b-q4_k_m\n".as_bytes(),
+            &mut Vec::new(),
+            &choices,
+            None,
+        )
+        .unwrap();
+        assert_eq!(selected.id, "qwen3.5-9b-q4_k_m");
+        assert_eq!((cfg.ctx_size, cfg.slots), (45000, 2));
+    }
+
+    #[test]
+    fn model_menu_uses_exact_local_plan_instead_of_catalog_size() {
+        let path = crate::test_fixture::hybrid_dense_model(true);
+        let hw = Hardware::detect();
+        let mut cfg = Config {
+            backend: Backend::Cpu,
+            ctx_size: 64,
+            slots: 1,
+            ..Default::default()
+        };
+        cfg.context.ram_memory_mib = Some(1024);
+        // Deliberately use an oversized catalog estimate for a tiny local GGUF.
+        let spec = catalog::find_model("qwen3.5-9b-q4_k_m").unwrap();
+        let estimated = model_choice(spec, &cfg, &hw, &[], None);
+        assert_eq!(estimated.fit, ModelFit::NeedsPlanning);
+        let exact = model_choice(spec, &cfg, &hw, &[], Some(&path));
+        assert_eq!(exact.fit, ModelFit::Exact);
+        assert!(exact.detail.contains("CPU 4 / GPU 0"));
+        assert!(exact.memory.unwrap().1 < 1024 * 1024 * 1024);
+        cfg.context.ram_memory_mib = Some(128);
+        let rejected = model_choice(spec, &cfg, &hw, &[], Some(&path));
+        assert_eq!(rejected.fit, ModelFit::Unavailable);
+        assert!(rejected.detail.contains("budget"));
+    }
+
+    #[test]
     fn selection_handles_default_invalid_input_ids_and_cancellation() {
         let choices = vec![&catalog::CATALOG[0], &catalog::CATALOG[1]];
         for (input, expected) in [("\n", 0), ("0\n999\n2\n", 1), ("qwen3-0.6b-q8_0\n", 0)] {
             assert_eq!(
-                choose_model(&mut input.as_bytes(), &mut Vec::new(), &choices)
+                choose_model(&mut input.as_bytes(), &mut Vec::new(), &choices, Some(0))
                     .unwrap()
                     .id,
                 choices[expected].id
             );
         }
         for input in ["", "q\n"] {
-            assert!(choose_model(&mut input.as_bytes(), &mut Vec::new(), &choices).is_err());
+            assert!(
+                choose_model(&mut input.as_bytes(), &mut Vec::new(), &choices, Some(0)).is_err()
+            );
         }
+        assert_eq!(
+            choose_model(&mut "\n".as_bytes(), &mut Vec::new(), &choices, Some(1))
+                .unwrap()
+                .id,
+            choices[1].id
+        );
+        assert!(choose_model(&mut "\nq\n".as_bytes(), &mut Vec::new(), &choices, None).is_err());
     }
 }
