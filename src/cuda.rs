@@ -1,4 +1,4 @@
-//! CUDA Qwen inference with FP16/native quantized weights and resident or RAM-backed
+//! CUDA transformer inference with FP16/native quantized weights and resident or RAM-backed
 //! KV storage. FP32 reductions/logits, cuBLAS GEMM and project-owned PTX kernels.
 
 use crate::backend::GpuInfo;
@@ -173,8 +173,8 @@ struct Layer {
     ffn: GpuFfn,
 }
 struct FullGpu {
-    q_norm: CudaSlice<f32>,
-    k_norm: CudaSlice<f32>,
+    q_norm: Option<CudaSlice<f32>>,
+    k_norm: Option<CudaSlice<f32>>,
     q: Matrix,
     k: Matrix,
     v: Matrix,
@@ -458,8 +458,8 @@ fn upload_hybrid(
             k: matrix(&a.k)?,
             v: matrix(&a.v)?,
             projection: matrix(&a.out)?,
-            q_norm: stream.clone_htod(&a.q_norm)?,
-            k_norm: stream.clone_htod(&a.k_norm)?,
+            q_norm: Some(stream.clone_htod(&a.q_norm)?),
+            k_norm: Some(stream.clone_htod(&a.k_norm)?),
             gated: true,
         }),
         Mixer::Delta(d) => GpuMixer::Delta(DeltaGpu {
@@ -1227,8 +1227,12 @@ impl CudaWorker {
                     attn_norm: stream.clone_htod(&l.attn_norm)?,
                     ffn_norm: stream.clone_htod(&l.ffn_norm)?,
                     mixer: GpuMixer::Full(FullGpu {
-                        q_norm: stream.clone_htod(&l.attn_q_norm)?,
-                        k_norm: stream.clone_htod(&l.attn_k_norm)?,
+                        q_norm: (!l.attn_q_norm.is_empty())
+                            .then(|| stream.clone_htod(&l.attn_q_norm))
+                            .transpose()?,
+                        k_norm: (!l.attn_k_norm.is_empty())
+                            .then(|| stream.clone_htod(&l.attn_k_norm))
+                            .transpose()?,
                         q: matrix(&l.attn_q)?,
                         k: matrix(&l.attn_k)?,
                         v: matrix(&l.attn_v)?,
@@ -1720,6 +1724,7 @@ impl CudaWorker {
                 .arg(&nh)
                 .arg(&rh)
                 .arg(&n)
+                .arg(&u32::from(self.rope.interleaved))
                 .launch(grid(n as usize)?)?;
         }
         Ok(())
@@ -2587,6 +2592,13 @@ impl CudaWorker {
         }
         let batch = ids.len();
         let (cos, sin) = self.rope.batch(&positions);
+        let query_tables = self
+            .rope
+            .query_batch(&positions)
+            .map(|(c, s)| -> Result<_> {
+                Ok((self.stream.clone_htod(&c)?, self.stream.clone_htod(&s)?))
+            })
+            .transpose()?;
         let cos = self.stream.clone_htod(&cos)?;
         let sin = self.stream.clone_htod(&sin)?;
         let positions = self
@@ -2621,9 +2633,16 @@ impl CudaWorker {
                 };
                 let k = self.linear(&a.k, &norm, batch)?;
                 let v = self.linear(&a.v, &norm, batch)?;
-                let mut q = self.norm(&q, &a.q_norm, c.head_dim)?;
-                let mut k = self.norm(&k, &a.k_norm, c.head_dim)?;
-                self.rope(&mut q, &positions, c.n_heads, &cos, &sin)?;
+                let mut q = match &a.q_norm {
+                    Some(w) => self.norm(&q, w, c.head_dim)?,
+                    None => q,
+                };
+                let mut k = match &a.k_norm {
+                    Some(w) => self.norm(&k, w, c.head_dim)?,
+                    None => k,
+                };
+                let (q_cos, q_sin) = query_tables.as_ref().map_or((&cos, &sin), |(c, s)| (c, s));
+                self.rope(&mut q, &positions, c.n_heads, q_cos, q_sin)?;
                 self.rope(&mut k, &positions, c.n_kv_heads, &cos, &sin)?;
                 self.write_cache(li, &k, &v, &offsets, &cache_positions)?;
                 let mut attn = self.attention(&q, groups, li, batch)?;
@@ -3480,6 +3499,9 @@ mod tests {
                     scaling: crate::options::RopeScaling::None,
                     factor: 1.0,
                     attention_factor: None,
+                    interleaved: false,
+                    temperature_scale: 0.0,
+                    yarn_log_multiplier: None,
                 },
                 &options,
             )
@@ -4131,6 +4153,7 @@ mod tests {
                 .arg(&2u32)
                 .arg(&2u32)
                 .arg(&8u32)
+                .arg(&0u32)
                 .launch(grid(8).unwrap())
                 .unwrap();
         }

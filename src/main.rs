@@ -15,6 +15,7 @@ mod hardware;
 mod hybrid;
 mod kernels;
 mod memory;
+mod mistral;
 mod model;
 mod optimize;
 mod options;
@@ -24,6 +25,7 @@ mod placement;
 mod quant;
 mod rope;
 mod sampler;
+mod sentencepiece;
 mod server;
 mod startup;
 #[cfg(test)]

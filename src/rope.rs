@@ -14,6 +14,9 @@ pub struct RopeMetadata {
     pub scaling: RopeScaling,
     pub factor: f64,
     pub attention_factor: Option<f64>,
+    pub interleaved: bool,
+    pub temperature_scale: f64,
+    pub yarn_log_multiplier: Option<f64>,
 }
 
 impl RopeMetadata {
@@ -49,6 +52,9 @@ impl RopeMetadata {
             scaling,
             factor,
             attention_factor: g.arch_f64("rope.scaling.attn_factor"),
+            interleaved: matches!(g.arch(), "llama" | "mistral3"),
+            temperature_scale: g.arch_f64("attention.temperature_scale").unwrap_or(0.0),
+            yarn_log_multiplier: g.arch_f64("rope.scaling.yarn_log_multiplier"),
         })
     }
 }
@@ -65,7 +71,10 @@ pub struct RopeInfo {
 #[derive(Debug, Clone)]
 pub struct Rope {
     pub info: RopeInfo,
+    pub interleaved: bool,
     inv_freq: Vec<f64>,
+    temperature_scale: f64,
+    temperature_context: usize,
 }
 
 impl Rope {
@@ -84,6 +93,17 @@ impl Rope {
         ensure!(
             context > 0 && context <= u32::MAX as usize,
             "context exceeds supported position range"
+        );
+        ensure!(
+            meta.temperature_scale.is_finite()
+                && meta.temperature_scale >= 0.0
+                && (meta.temperature_scale == 0.0 || meta.original_context > 0),
+            "invalid attention temperature scaling"
+        );
+        ensure!(
+            meta.yarn_log_multiplier
+                .is_none_or(|v| v.is_finite() && v >= 0.0),
+            "invalid YaRN log multiplier"
         );
         let original = options.rope_original_ctx.unwrap_or(meta.original_context);
         let scaling = match options.rope_scaling {
@@ -125,7 +145,15 @@ impl Rope {
                 } else {
                     None
                 })
-                .unwrap_or(1.0 + 0.1 * factor.ln())
+                .unwrap_or_else(|| {
+                    let scale = 1.0 + 0.1 * factor.ln();
+                    match meta.yarn_log_multiplier {
+                        Some(multiplier) if multiplier > 0.0 => {
+                            scale / (1.0 + 0.1 * multiplier * factor.ln())
+                        }
+                        _ => scale,
+                    }
+                })
         } else {
             1.0
         };
@@ -167,7 +195,39 @@ impl Rope {
                 attention_factor,
             },
             inv_freq,
+            interleaved: meta.interleaved,
+            temperature_scale: meta.temperature_scale,
+            temperature_context: meta.original_context,
         })
+    }
+
+    pub fn query_scale(&self, position: usize) -> f32 {
+        if self.temperature_scale == 0.0 {
+            return 1.0;
+        }
+        (1.0 + self.temperature_scale * ((position / self.temperature_context) as f64 + 1.0).ln())
+            as f32
+    }
+
+    /// Fold query-only temperature scaling into the rotation coefficients.
+    /// Mistral rotates the entire head, so this scales every query component.
+    #[cfg(any(feature = "cuda", test))]
+    pub fn query_batch(&self, positions: &[usize]) -> Option<(Vec<f32>, Vec<f32>)> {
+        if self.temperature_scale == 0.0 {
+            return None;
+        }
+        let (mut cos, mut sin) = self.batch(positions);
+        for ((c, s), &pos) in cos
+            .chunks_mut(self.inv_freq.len())
+            .zip(sin.chunks_mut(self.inv_freq.len()))
+            .zip(positions)
+        {
+            let scale = self.query_scale(pos);
+            for value in c.iter_mut().chain(s) {
+                *value *= scale;
+            }
+        }
+        Some((cos, sin))
     }
 
     pub fn batch(&self, positions: &[usize]) -> (Vec<f32>, Vec<f32>) {
@@ -194,6 +254,9 @@ mod tests {
             scaling: RopeScaling::None,
             factor: 1.0,
             attention_factor: None,
+            interleaved: false,
+            temperature_scale: 0.0,
+            yarn_log_multiplier: None,
         }
     }
     #[test]
@@ -248,5 +311,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ministral_yarn_and_query_temperature_match_published_equations() {
+        let meta = RopeMetadata {
+            context: 262144,
+            original_context: 16384,
+            scaling: RopeScaling::Yarn,
+            factor: 16.0,
+            attention_factor: None,
+            interleaved: true,
+            temperature_scale: 0.1,
+            yarn_log_multiplier: Some(1.0),
+        };
+        let rope = Rope::new(128, 1e6, 32768, &meta, &ContextOptions::default()).unwrap();
+        assert!(rope.interleaved);
+        assert_eq!(rope.info.factor, 16.0);
+        assert_eq!(rope.info.attention_factor, 1.0);
+        for pos in [0, 16383, 16384, 32767, 32768, 262143] {
+            let expected = 1.0 + 0.1 * ((pos / 16384 + 1) as f64).ln();
+            assert!((rope.query_scale(pos) as f64 - expected).abs() < 1e-7);
+            let (c, s) = rope.batch(&[pos]);
+            let (qc, qs) = rope.query_batch(&[pos]).unwrap();
+            for i in 0..64 {
+                assert!((qc[i] as f64 - c[i] as f64 * expected).abs() < 2e-7);
+                assert!((qs[i] as f64 - s[i] as f64 * expected).abs() < 2e-7);
+            }
+        }
+        // YaRN correction dimensions: floor(128*ln(16384/(32*2π))/(2*ln(1e6)))=20,
+        // ceil(128*ln(16384/(1*2π))/(2*ln(1e6)))=37.
+        let ramp = (28.0 - 20.0) / (37.0 - 20.0);
+        let expected = 1e6f64.powf(-56.0 / 128.0) * (1.0 - ramp + ramp / 16.0);
+        assert!((rope.inv_freq[28] - expected).abs() < 1e-12);
     }
 }

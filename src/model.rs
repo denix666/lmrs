@@ -62,7 +62,7 @@ pub fn prof_report() {
     }
 }
 
-/// Qwen transformer hyper-parameters derived from GGUF metadata.
+/// Transformer hyper-parameters derived from GGUF metadata.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub hidden_size: usize,
@@ -192,15 +192,31 @@ pub(crate) fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
 }
 
 pub(crate) fn rope_apply(v: &mut [f32], cos: &[f32], sin: &[f32], rope_dim: usize, pos: usize) {
+    rope_apply_layout(v, cos, sin, rope_dim, pos, false);
+}
+
+pub(crate) fn rope_apply_layout(
+    v: &mut [f32],
+    cos: &[f32],
+    sin: &[f32],
+    rope_dim: usize,
+    pos: usize,
+    interleaved: bool,
+) {
     let half = rope_dim / 2;
     let base = pos * half;
     for i in 0..half {
         let c = cos[base + i];
         let s = sin[base + i];
-        let x0 = v[i];
-        let x1 = v[i + half];
-        v[i] = x0 * c - x1 * s;
-        v[i + half] = x0 * s + x1 * c;
+        let (a, b) = if interleaved {
+            (2 * i, 2 * i + 1)
+        } else {
+            (i, i + half)
+        };
+        let x0 = v[a];
+        let x1 = v[b];
+        v[a] = x0 * c - x1 * s;
+        v[b] = x0 * s + x1 * c;
     }
 }
 
@@ -539,9 +555,29 @@ impl Model {
             Gguf::open(path).with_context(|| format!("failed to open model {}", path.display()))?;
         let arch = gguf.arch().to_string();
         ensure!(
-            matches!(arch.as_str(), "qwen3" | "qwen35" | "qwen35moe"),
-            "unsupported model architecture {arch:?}; supported GGUF architectures are qwen3, qwen35 and qwen35moe"
+            matches!(
+                arch.as_str(),
+                "qwen3" | "qwen35" | "qwen35moe" | "llama" | "mistral3"
+            ),
+            "unsupported model architecture {arch:?}; supported GGUF architectures are qwen3, qwen35, qwen35moe, llama (Mistral 7B) and mistral3 (Ministral 3)"
         );
+        let mistral = matches!(arch.as_str(), "llama" | "mistral3");
+        if mistral {
+            ensure!(
+                gguf.arch_u32("attention.sliding_window").unwrap_or(0) == 0,
+                "sliding-window attention is not supported; use Mistral 7B v0.2/v0.3 or Ministral 3"
+            );
+            ensure!(
+                gguf.arch_u32("expert_count").unwrap_or(0) == 0,
+                "Mistral MoE architectures are not supported"
+            );
+            ensure!(
+                !gguf.tensors.iter().any(|t| t.name.ends_with(".bias")
+                    || t.name.contains("rope_freqs")
+                    || t.name.contains("ffn_norm_ada")),
+                "this Mistral variant uses unsupported bias, adaptive normalization or RoPE factor tensors"
+            );
+        }
         let cfg = Self::parse_config(&gguf)?;
         let tok = Arc::new(Tokenizer::from_gguf(&gguf)?);
         ensure!(
@@ -592,8 +628,22 @@ impl Model {
             let attn_k = get("attn_k.weight")?;
             let attn_v = get("attn_v.weight")?;
             let attn_output = get("attn_output.weight")?;
-            let attn_q_norm = Self::read_vector_f32(&gguf, &get("attn_q_norm.weight")?)?;
-            let attn_k_norm = Self::read_vector_f32(&gguf, &get("attn_k_norm.weight")?)?;
+            let (attn_q_norm, attn_k_norm) = if mistral {
+                ensure!(
+                    gguf.tensor(&format!("blk.{i}.attn_q_norm.weight"))
+                        .is_none()
+                        && gguf
+                            .tensor(&format!("blk.{i}.attn_k_norm.weight"))
+                            .is_none(),
+                    "unexpected Q/K normalization in Mistral layer {i}"
+                );
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    Self::read_vector_f32(&gguf, &get("attn_q_norm.weight")?)?,
+                    Self::read_vector_f32(&gguf, &get("attn_k_norm.weight")?)?,
+                )
+            };
             let ffn_norm = Self::read_vector_f32(&gguf, &get("ffn_norm.weight")?)?;
             let ffn_gate = get("ffn_gate.weight")?;
             let ffn_up = get("ffn_up.weight")?;
@@ -604,7 +654,7 @@ impl Model {
                 "layer {i}: norm size mismatch"
             );
             ensure!(
-                attn_q_norm.len() == cfg.head_dim && attn_k_norm.len() == cfg.head_dim,
+                mistral || (attn_q_norm.len() == cfg.head_dim && attn_k_norm.len() == cfg.head_dim),
                 "layer {i}: qk norm size mismatch"
             );
             Self::expect_shape(&attn_q, 2, cfg.hidden_size, cfg.q_dim)
@@ -643,6 +693,10 @@ impl Model {
             cfg.rope_dim
         );
         let rope_metadata = RopeMetadata::from_gguf(&gguf, cfg.context_len)?;
+        ensure!(
+            !mistral || cfg.rope_dim == cfg.head_dim,
+            "Mistral requires full-head rotary dimensions"
+        );
         let rope = Rope::new(
             cfg.rope_dim,
             cfg.rope_theta,
@@ -1120,13 +1174,37 @@ impl Model {
             {
                 for hh in 0..cfg.n_heads {
                     let qh = &mut q[hh * cfg.head_dim..(hh + 1) * cfg.head_dim];
-                    rmsnorm_inplace(qh, &layer.attn_q_norm, cfg.rms_eps);
-                    rope_apply(qh, &rope_cos, &rope_sin, cfg.rope_dim, batch_row);
+                    if !layer.attn_q_norm.is_empty() {
+                        rmsnorm_inplace(qh, &layer.attn_q_norm, cfg.rms_eps);
+                    }
+                    rope_apply_layout(
+                        qh,
+                        &rope_cos,
+                        &rope_sin,
+                        cfg.rope_dim,
+                        batch_row,
+                        self.rope.interleaved,
+                    );
+                    let scale = self.rope.query_scale(item.pos);
+                    if scale != 1.0 {
+                        for v in qh {
+                            *v *= scale;
+                        }
+                    }
                 }
                 for kh in 0..cfg.n_kv_heads {
                     let ks = &mut k[kh * cfg.head_dim..(kh + 1) * cfg.head_dim];
-                    rmsnorm_inplace(ks, &layer.attn_k_norm, cfg.rms_eps);
-                    rope_apply(ks, &rope_cos, &rope_sin, cfg.rope_dim, batch_row);
+                    if !layer.attn_k_norm.is_empty() {
+                        rmsnorm_inplace(ks, &layer.attn_k_norm, cfg.rms_eps);
+                    }
+                    rope_apply_layout(
+                        ks,
+                        &rope_cos,
+                        &rope_sin,
+                        cfg.rope_dim,
+                        batch_row,
+                        self.rope.interleaved,
+                    );
                 }
                 let cache = &mut kv[item.slot];
                 for kh in 0..cfg.n_kv_heads {

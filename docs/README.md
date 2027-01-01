@@ -10,6 +10,7 @@
 | [Automatic setup](optimize.md) | Measured hardware tuning, context ≥32k and timestamped configuration backups. |
 | [CLI reference](cli.md) | Commands and server options. |
 | [Model catalog](models.md) | All model choices, memory-fit statuses and Qwen3.5-9B artifact details. |
+| [Mistral models](mistral.md) | Mistral 7B / Ministral 3 support, tokenization, chat/tools and validation. |
 | [Configuration](configuration.md) | Saved settings, context capacity, RoPE, KV formats and memory planning. |
 | [systemd service](systemd.md) | Installation, service management, logs and startup at boot. |
 | [CUDA](cuda.md) | GPU selection, weight storage, KV offload and concurrent slots. |

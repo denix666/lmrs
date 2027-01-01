@@ -808,7 +808,10 @@ mod tests {
 
     #[test]
     fn selection_handles_default_invalid_input_ids_and_cancellation() {
-        let choices = vec![&catalog::CATALOG[0], &catalog::CATALOG[1]];
+        let choices = vec![
+            catalog::find_model("qwen3-0.6b-q8_0").unwrap(),
+            catalog::find_model("qwen3-1.7b-q8_0").unwrap(),
+        ];
         for (input, expected) in [("\n", 0), ("0\n999\n2\n", 1), ("qwen3-0.6b-q8_0\n", 0)] {
             assert_eq!(
                 choose_model(&mut input.as_bytes(), &mut Vec::new(), &choices, Some(0))

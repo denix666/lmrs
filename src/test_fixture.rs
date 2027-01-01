@@ -12,6 +12,7 @@ fn string(out: &mut Vec<u8>, s: &str) {
 fn kind(v: &V) -> u32 {
     match v {
         V::U32(_) => 4,
+        V::I32(_) => 5,
         V::F32(_) => 6,
         V::Bool(_) => 7,
         V::String(_) => 8,
@@ -22,6 +23,7 @@ fn kind(v: &V) -> u32 {
 fn value(out: &mut Vec<u8>, v: &V) {
     match v {
         V::U32(v) => out.extend_from_slice(&v.to_le_bytes()),
+        V::I32(v) => out.extend_from_slice(&v.to_le_bytes()),
         V::F32(v) => out.extend_from_slice(&v.to_le_bytes()),
         V::Bool(v) => out.push(u8::from(*v)),
         V::String(v) => string(out, v),
@@ -50,6 +52,186 @@ pub fn hybrid_dense_model(quantized: bool) -> PathBuf {
 
 pub fn hybrid_dense_model_with_context(quantized: bool, context: u32) -> PathBuf {
     hybrid_fixture(quantized, false, true, context)
+}
+
+pub fn mistral_tokenizer(format: crate::mistral::Format) -> Vec<(String, V)> {
+    use crate::mistral::Format;
+    let tekken = format == Format::Tekken;
+    let mut tokens = if tekken {
+        crate::tokenizer::fixture_byte_tokens()
+    } else {
+        (0..256).map(|b| format!("<0x{b:02X}>")).collect()
+    };
+    let mut types = vec![if tekken { 1 } else { 6 }; tokens.len()];
+    if !tekken {
+        for token in ["▁", "a", "b", "c", "ab", "bc"] {
+            tokens.push(token.into());
+            types.push(1);
+        }
+    }
+    let specials = if format == Format::Legacy {
+        vec!["<unk>", "<s>", "</s>"]
+    } else {
+        vec![
+            "<unk>",
+            "<s>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "[TOOL_CALLS]",
+            "[AVAILABLE_TOOLS]",
+            "[/AVAILABLE_TOOLS]",
+            "[TOOL_RESULTS]",
+            "[/TOOL_RESULTS]",
+            "[ARGS]",
+            "[SYSTEM_PROMPT]",
+            "[/SYSTEM_PROMPT]",
+        ]
+    };
+    let bos = tokens.len() + 1;
+    let eos = tokens.len() + 2;
+    for token in specials {
+        tokens.push(token.into());
+        types.push(3);
+    }
+    let scores = (0..tokens.len()).map(|i| V::F32(-(i as f32))).collect();
+    let mut meta = vec![
+        (
+            "general.architecture".into(),
+            V::String(if tekken { "mistral3" } else { "llama" }.into()),
+        ),
+        (
+            "tokenizer.ggml.model".into(),
+            V::String(if tekken { "gpt2" } else { "llama" }.into()),
+        ),
+        (
+            "tokenizer.ggml.pre".into(),
+            V::String(if tekken { "tekken" } else { "default" }.into()),
+        ),
+        (
+            "tokenizer.ggml.tokens".into(),
+            V::Array(tokens.into_iter().map(V::String).collect()),
+        ),
+        (
+            "tokenizer.ggml.token_type".into(),
+            V::Array(types.into_iter().map(V::I32).collect()),
+        ),
+        ("tokenizer.ggml.bos_token_id".into(), V::U32(bos as u32)),
+        ("tokenizer.ggml.eos_token_id".into(), V::U32(eos as u32)),
+        ("tokenizer.ggml.add_bos_token".into(), V::Bool(true)),
+    ];
+    if tekken {
+        meta.push((
+            "tokenizer.ggml.merges".into(),
+            V::Array(vec![V::String("missing missing".into())]),
+        ));
+    } else {
+        meta.push(("tokenizer.ggml.scores".into(), V::Array(scores)));
+    }
+    meta
+}
+
+pub fn mistral_model(format: crate::mistral::Format, quantized: bool) -> PathBuf {
+    let mut meta = mistral_tokenizer(format);
+    let vocab = meta
+        .iter()
+        .find(|(k, _)| k == "tokenizer.ggml.tokens")
+        .unwrap()
+        .1
+        .as_array()
+        .unwrap()
+        .len();
+    let arch = if format == crate::mistral::Format::Tekken {
+        "mistral3"
+    } else {
+        "llama"
+    };
+    for (key, value) in [
+        ("block_count", 2),
+        ("context_length", 65536),
+        ("embedding_length", 32),
+        ("feed_forward_length", 64),
+        ("attention.head_count", 4),
+        ("attention.head_count_kv", 2),
+        ("attention.key_length", 16),
+        ("attention.value_length", 16),
+        ("rope.dimension_count", 16),
+    ] {
+        meta.push((format!("{arch}.{key}"), V::U32(value)));
+    }
+    meta.push((
+        format!("{arch}.attention.layer_norm_rms_epsilon"),
+        V::F32(1e-5),
+    ));
+    meta.push((format!("{arch}.rope.freq_base"), V::F32(10000.0)));
+    if arch == "mistral3" {
+        meta.extend([
+            (
+                "mistral3.rope.scaling.type".into(),
+                V::String("yarn".into()),
+            ),
+            ("mistral3.rope.scaling.factor".into(), V::F32(4096.0)),
+            (
+                "mistral3.rope.scaling.original_context_length".into(),
+                V::U32(16),
+            ),
+            (
+                "mistral3.rope.scaling.yarn_log_multiplier".into(),
+                V::F32(1.0),
+            ),
+            ("mistral3.attention.temperature_scale".into(), V::F32(0.1)),
+        ]);
+    }
+    let mut tensors = Vec::new();
+    let mut seed = 29u32;
+    let mut add = |name: String, dims: Vec<usize>, norm: bool| {
+        let elements = dims.iter().product::<usize>();
+        let values: Vec<f32> = (0..elements)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if norm {
+                    1.0
+                } else {
+                    ((seed >> 8) as f32 / 16777216.0 - 0.5) * 0.5
+                }
+            })
+            .collect();
+        let (ty, bytes) = if quantized && !norm {
+            let mut bytes = vec![0; elements / 32 * 34];
+            for (src, dest) in values.chunks_exact(32).zip(bytes.chunks_exact_mut(34)) {
+                encode_q8(src, dest).unwrap();
+            }
+            (quant::GGML_TYPE_Q8_0, bytes)
+        } else {
+            (
+                quant::GGML_TYPE_F32,
+                values.into_iter().flat_map(f32::to_le_bytes).collect(),
+            )
+        };
+        tensors.push((name, dims, ty, bytes));
+    };
+    add("token_embd.weight".into(), vec![32, vocab], false);
+    if arch == "llama" {
+        add("output.weight".into(), vec![32, vocab], false);
+    }
+    add("output_norm.weight".into(), vec![32], true);
+    for layer in 0..2 {
+        for name in ["attn_norm.weight", "ffn_norm.weight"] {
+            add(format!("blk.{layer}.{name}"), vec![32], true);
+        }
+        for (name, dims) in [
+            ("attn_q.weight", vec![32, 64]),
+            ("attn_k.weight", vec![32, 32]),
+            ("attn_v.weight", vec![32, 32]),
+            ("attn_output.weight", vec![64, 32]),
+            ("ffn_gate.weight", vec![32, 64]),
+            ("ffn_up.weight", vec![32, 64]),
+            ("ffn_down.weight", vec![64, 32]),
+        ] {
+            add(format!("blk.{layer}.{name}"), dims, false);
+        }
+    }
+    write_gguf(meta, tensors)
 }
 
 fn hybrid_fixture(quantized: bool, wide_delta: bool, dense: bool, context: u32) -> PathBuf {
@@ -300,6 +482,13 @@ fn hybrid_fixture(quantized: bool, wide_delta: bool, dense: bool, context: u32) 
             );
         }
     }
+    write_gguf(meta, tensors)
+}
+
+pub fn write_gguf(
+    meta: Vec<(String, V)>,
+    tensors: Vec<(String, Vec<usize>, u32, Vec<u8>)>,
+) -> PathBuf {
     let mut out = b"GGUF".to_vec();
     out.extend_from_slice(&3u32.to_le_bytes());
     out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());

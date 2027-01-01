@@ -1,13 +1,17 @@
 use crate::gguf::Gguf;
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 
-/// Byte-level BPE tokenizer built from GGUF metadata (Qwen / GPT-2 style).
+/// GGUF tokenization for Qwen BPE, Mistral SentencePiece BPE and Tekken.
 pub struct Tokenizer {
     qwen35: bool,
+    tekken: bool,
+    sentencepiece: Option<crate::sentencepiece::SentencePiece>,
+    mistral_format: Option<crate::mistral::Format>,
+    direct_tokens: HashMap<Vec<u8>, u32>,
     token_bytes: Vec<Vec<u8>>,
     token_type: Vec<i32>,
     merges: HashMap<(u32, u32), (u32, u32)>,
@@ -23,9 +27,10 @@ impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let model = g.get_str("tokenizer.ggml.model").unwrap_or("");
         ensure!(
-            model == "gpt2",
-            "unsupported tokenizer model {model:?}; only GPT-2 style BPE (Qwen) is supported"
+            matches!(model, "gpt2" | "llama"),
+            "unsupported tokenizer model {model:?}; supported: GPT-2/Tekken BPE and SentencePiece BPE"
         );
+        let tekken = g.get_str("tokenizer.ggml.pre") == Some("tekken");
         let tokens = g
             .get_strings("tokenizer.ggml.tokens")
             .context("missing tokenizer.ggml.tokens")?;
@@ -37,9 +42,15 @@ impl Tokenizer {
             token_type.len() == tokens.len(),
             "token_type/tokens length mismatch in GGUF"
         );
-        let raw_merges = g
-            .get_strings("tokenizer.ggml.merges")
-            .context("missing tokenizer.ggml.merges")?;
+        let sentencepiece = (model == "llama")
+            .then(|| crate::sentencepiece::SentencePiece::from_gguf(g, &tokens))
+            .transpose()?;
+        let raw_merges = if sentencepiece.is_some() {
+            Vec::new()
+        } else {
+            g.get_strings("tokenizer.ggml.merges")
+                .context("missing tokenizer.ggml.merges")?
+        };
 
         let (byte_to_unicode, unicode_to_byte) = build_byte_unicode_tables();
         let mut token_to_id = HashMap::with_capacity(tokens.len());
@@ -50,9 +61,22 @@ impl Tokenizer {
         let mut token_bytes = Vec::with_capacity(tokens.len());
         for (i, tok) in tokens.iter().enumerate() {
             let ty = token_type[i];
-            let bytes = if ty == 3 || ty == 5 {
+            let bytes = if matches!(g.arch(), "llama" | "mistral3")
+                && matches!(tok.as_str(), "[TOOL_CALLS]" | "[ARGS]" | "[CALL_ID]")
+            {
+                tok.as_bytes().to_vec()
+            } else if ty == 3 || ty == 5 {
                 // CONTROL and UNUSED tokens are not part of decoded text.
                 Vec::new()
+            } else if sentencepiece.is_some() && ty == 6 {
+                let byte = tok
+                    .strip_prefix("<0x")
+                    .and_then(|s| s.strip_suffix('>'))
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    .context("invalid SentencePiece byte token")?;
+                vec![byte]
+            } else if sentencepiece.is_some() {
+                tok.replace('▁', " ").into_bytes()
             } else if ty == 1 {
                 // Normal BPE token: stored in GPT-2 unicode byte encoding.
                 let mut out = Vec::with_capacity(tok.len());
@@ -104,7 +128,7 @@ impl Tokenizer {
 
         let mut byte_token_ids = [0u32; 256];
         let mut missing_bytes = Vec::new();
-        for b in 0..256usize {
+        for b in 0..if sentencepiece.is_none() { 256 } else { 0 } {
             let s = byte_to_unicode[b].to_string();
             match token_to_id.get(&s) {
                 Some(&id) => byte_token_ids[b] = id,
@@ -118,7 +142,13 @@ impl Tokenizer {
         );
 
         let bos_id = g.get_u32("tokenizer.ggml.bos_token_id");
-        let add_bos = g.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(false);
+        let add_bos = g
+            .get_bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or(model == "llama" || tekken);
+        ensure!(
+            !add_bos || bos_id.is_some_and(|id| (id as usize) < tokens.len()),
+            "invalid or missing BOS token"
+        );
 
         let mut eos_ids = Vec::new();
         if let Some(v) = g.get("tokenizer.ggml.eos_token_id") {
@@ -129,16 +159,35 @@ impl Tokenizer {
             }
         }
         // Qwen3 stops on <|im_end|> and <|endoftext|>.
-        for name in ["<|im_end|>", "<|endoftext|>"] {
-            if let Some(&id) = token_to_id.get(name) {
+        for name in if matches!(g.arch(), "llama" | "mistral3") {
+            &[][..]
+        } else {
+            &["<|im_end|>", "<|endoftext|>"][..]
+        } {
+            if let Some(&id) = token_to_id.get(*name) {
                 if !eos_ids.contains(&id) {
                     eos_ids.push(id);
                 }
             }
         }
 
+        let mistral_format = crate::mistral::Format::from_gguf(g, &token_to_id)?;
+        let direct_tokens = if tekken {
+            token_bytes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| token_type[*i] == 1)
+                .map(|(i, bytes)| (bytes.clone(), i as u32))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         Ok(Self {
             qwen35: g.get_str("tokenizer.ggml.pre") == Some("qwen35"),
+            tekken,
+            sentencepiece,
+            mistral_format,
+            direct_tokens,
             token_bytes,
             token_type,
             merges,
@@ -153,6 +202,9 @@ impl Tokenizer {
 
     pub fn eos_ids(&self) -> &[u32] {
         &self.eos_ids
+    }
+    pub fn mistral_format(&self) -> Option<crate::mistral::Format> {
+        self.mistral_format
     }
     pub fn bos_id(&self) -> Option<u32> {
         self.bos_id
@@ -176,7 +228,7 @@ impl Tokenizer {
     /// Encode text, recognizing special tokens (e.g. `<|im_start|>`, `<tool_call>`, ` thinking`).
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let normalized_storage;
-        let text = if text.is_ascii() {
+        let text = if text.is_ascii() || self.tekken || self.sentencepiece.is_some() {
             text
         } else {
             normalized_storage = text.nfc().collect::<String>();
@@ -190,12 +242,14 @@ impl Tokenizer {
         }
         let mut normal_start = 0usize;
         let mut pos = 0usize;
+        let mut prefix = true;
         while pos < text.len() {
             if let Some((sp, id)) = self.match_special(&text[pos..]) {
                 if normal_start < pos {
-                    self.encode_normal(&text[normal_start..pos], &mut ids);
+                    self.encode_fragment(&text[normal_start..pos], prefix, &mut ids);
                 }
                 ids.push(id);
+                prefix = self.sentencepiece.as_ref().is_some_and(|s| !s.prefix_first);
                 pos += sp.len();
                 normal_start = pos;
             } else {
@@ -204,7 +258,7 @@ impl Tokenizer {
             }
         }
         if normal_start < text.len() {
-            self.encode_normal(&text[normal_start..], &mut ids);
+            self.encode_fragment(&text[normal_start..], prefix, &mut ids);
         }
         ids
     }
@@ -223,8 +277,17 @@ impl Tokenizer {
         None
     }
 
-    fn encode_normal(&self, text: &str, out: &mut Vec<u32>) {
-        for piece in pretokenize(text, self.qwen35) {
+    fn encode_fragment(&self, text: &str, prefix: bool, out: &mut Vec<u32>) {
+        if let Some(spm) = &self.sentencepiece {
+            spm.encode(text, prefix, out);
+            return;
+        }
+        let pieces = if self.tekken {
+            pretokenize_tekken(text)
+        } else {
+            pretokenize(text, self.qwen35)
+        };
+        for piece in pieces {
             let cached = {
                 let cache = self.cache.lock().unwrap();
                 cache.get(piece).cloned()
@@ -246,6 +309,9 @@ impl Tokenizer {
     }
 
     fn bpe(&self, piece: &str) -> Vec<u32> {
+        if let Some(&id) = self.direct_tokens.get(piece.as_bytes()) {
+            return vec![id];
+        }
         let mut parts: Vec<u32> = piece
             .bytes()
             .map(|b| self.byte_token_ids[b as usize])
@@ -284,12 +350,135 @@ impl Tokenizer {
         for &id in ids {
             bytes.extend_from_slice(self.token_bytes(id));
         }
+        if self.sentencepiece.as_ref().is_some_and(|s| s.add_prefix) && bytes.first() == Some(&b' ')
+        {
+            bytes.remove(0);
+        }
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Decode a token given previous undecoded bytes (for streaming), returning bytes.
     pub fn token_to_bytes(&self, id: u32) -> &[u8] {
         self.token_bytes(id)
+    }
+}
+
+fn pretokenize_tekken(text: &str) -> Vec<&str> {
+    // The official Tekken pattern, with its trailing-whitespace lookahead
+    // handled below so the linear-time regex engine can be used.
+    static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\A(?:[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|",
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|",
+            r"\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+)"
+        ))
+        .expect("valid Tekken pattern")
+    });
+    let mut pieces = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let end = PATTERN.find(rest).map_or_else(
+            || {
+                let end = rest
+                    .char_indices()
+                    .take_while(|(_, c)| c.is_whitespace())
+                    .map(|(i, c)| i + c.len_utf8())
+                    .last()
+                    .unwrap_or(0);
+                if end == 0 {
+                    return rest.chars().next().unwrap().len_utf8();
+                }
+                if end < rest.len() {
+                    let last = rest[..end].char_indices().next_back().unwrap().0;
+                    if last > 0 {
+                        return last;
+                    }
+                }
+                end
+            },
+            |m| m.end(),
+        );
+        pieces.push(&rest[..end]);
+        pos += end;
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod mistral_tests {
+    use super::*;
+    use crate::{gguf::MetaValue as V, mistral::Format, test_fixture};
+
+    #[test]
+    fn sentencepiece_merge_scores_spaces_and_utf8_fallback() {
+        let mut meta = test_fixture::mistral_tokenizer(Format::ToolsJson);
+        meta.push(("tokenizer.ggml.add_space_prefix".into(), V::Bool(false)));
+        let path = test_fixture::write_gguf(meta.clone(), vec![]);
+        let tok = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+        assert_eq!(&tok.encode("abc")[1..], &[260, 259]);
+        assert_eq!(tok.decode(&tok.encode("a\u{301}\t\n😀")), "a\u{301}\t\n😀");
+        let scores = &mut meta
+            .iter_mut()
+            .find(|(k, _)| k == "tokenizer.ggml.scores")
+            .unwrap()
+            .1;
+        let V::Array(scores) = scores else {
+            unreachable!()
+        };
+        scores[261] = V::F32(1.0);
+        let path = test_fixture::write_gguf(meta, vec![]);
+        let tok = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+        assert_eq!(&tok.encode("abc")[1..], &[257, 261]);
+        let path =
+            test_fixture::write_gguf(test_fixture::mistral_tokenizer(Format::ToolsJson), vec![]);
+        let tok = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+        for text in ["abc", " abc", "  abc", "\nabc", "αβ", "e\u{301}"] {
+            assert_eq!(tok.decode(&tok.encode(text)), text);
+        }
+    }
+
+    #[test]
+    fn tekken_preserves_unicode_and_uses_its_own_word_boundaries() {
+        assert_eq!(
+            pretokenize_tekken("camelCase e\u{301} Z\u{308} 123!\n/"),
+            vec![
+                "camel",
+                "Case",
+                " e\u{301}",
+                " Z\u{308}",
+                " ",
+                "1",
+                "2",
+                "3",
+                "!\n/"
+            ]
+        );
+        let path =
+            test_fixture::write_gguf(test_fixture::mistral_tokenizer(Format::Tekken), vec![]);
+        let tok = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+        let text = "e\u{301} é Привет 中文 😀\t\n";
+        assert_eq!(tok.decode(&tok.encode(text)), text);
+        assert_ne!(tok.encode("e\u{301}"), tok.encode("é"));
+        let text = "[TOOL_CALLS]weather[ARGS]{}";
+        assert_eq!(tok.decode(&tok.encode(text)), text);
+    }
+
+    #[test]
+    #[ignore = "requires external GGUF tokenizer metadata and reference vectors"]
+    fn mistral_tokenizers_match_external_references() {
+        let file = std::env::var("LMRS_MISTRAL_TOKEN_VECTORS").unwrap();
+        let models: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        for model in models.as_array().unwrap() {
+            let g = Gguf::open(std::path::Path::new(model["gguf"].as_str().unwrap())).unwrap();
+            let tok = Tokenizer::from_gguf(&g).unwrap();
+            for case in model["cases"].as_array().unwrap() {
+                let text = case["text"].as_str().unwrap();
+                let expected: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+                assert_eq!(tok.encode(text), expected, "{}: {text:?}", model["name"]);
+            }
+        }
     }
 }
 

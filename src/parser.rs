@@ -106,6 +106,7 @@ enum Mode {
 /// Stateful parser turning raw generated text into reasoning, content and tool
 /// calls. Handles tags split across token boundaries.
 pub struct OutputParser {
+    mistral: Option<crate::mistral::Parser>,
     tool_schemas: HashMap<String, Value>,
     tool_stats: ToolParseStats,
     buf: String,
@@ -125,6 +126,7 @@ pub struct ToolParseStats {
 impl OutputParser {
     pub fn new() -> Self {
         Self {
+            mistral: None,
             tool_schemas: HashMap::new(),
             tool_stats: ToolParseStats::default(),
             buf: String::new(),
@@ -137,11 +139,11 @@ impl OutputParser {
     }
 
     pub fn tool_calls(&self) -> usize {
-        self.tool_index
+        self.mistral.as_ref().map_or(self.tool_index, |p| p.calls())
     }
 
     pub fn tool_parse_stats(&self) -> ToolParseStats {
-        self.tool_stats
+        self.mistral.as_ref().map_or(self.tool_stats, |p| p.stats())
     }
 
     pub fn for_request(initial_reasoning: bool, tools: &[Value]) -> Self {
@@ -162,9 +164,18 @@ impl OutputParser {
         parser
     }
 
+    pub fn for_mistral(format: crate::mistral::Format, tools: &[Value]) -> Self {
+        let mut parser = Self::new();
+        parser.mistral = Some(crate::mistral::Parser::new(format, tools));
+        parser
+    }
+
     pub fn feed(&mut self, text: &str) -> Vec<Delta> {
         if self.finished {
             return Vec::new();
+        }
+        if let Some(parser) = &mut self.mistral {
+            return parser.feed(text, false);
         }
         self.buf.push_str(text);
         let mut out = Vec::new();
@@ -175,6 +186,10 @@ impl OutputParser {
     pub fn finish(&mut self) -> Vec<Delta> {
         if self.finished {
             return Vec::new();
+        }
+        if let Some(parser) = &mut self.mistral {
+            self.finished = true;
+            return parser.feed("", true);
         }
         let mut out = Vec::new();
         self.process(true, &mut out);

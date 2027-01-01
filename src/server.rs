@@ -301,7 +301,20 @@ async fn chat_completions(
         return error_response(StatusCode::BAD_REQUEST,"this engine currently accepts text content only","invalid_request_error",Some("unsupported_content_type"));
     }
     let hybrid = matches!(info.architecture.as_str(), "qwen35" | "qwen35moe");
-    let (prompt, turn_prefix_bytes) = if hybrid {
+    let (prompt, turn_prefix_bytes) = if let Some(format) = state.engine.tokenizer.mistral_format()
+    {
+        match crate::mistral::render(format, &req.messages, tools) {
+            Ok(text) => (text, None),
+            Err(error) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    error.to_string(),
+                    "invalid_request_error",
+                    Some("invalid_messages"),
+                );
+            }
+        }
+    } else if hybrid {
         let preserve = req
             .chat_template_kwargs
             .as_ref()

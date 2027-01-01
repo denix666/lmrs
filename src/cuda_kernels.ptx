@@ -74,7 +74,8 @@ DONE: ret;
 
 .visible .entry rope(
  .param .u64 p_x, .param .u64 p_cos, .param .u64 p_sin, .param .u64 p_pos,
- .param .u32 p_hd, .param .u32 p_heads, .param .u32 p_half, .param .u32 p_n
+ .param .u32 p_hd, .param .u32 p_heads, .param .u32 p_half, .param .u32 p_n,
+ .param .u32 p_interleaved
 ) {
  .reg .pred %p;
  .reg .b32 %r<14>;
@@ -89,8 +90,10 @@ DONE: ret;
  mul.wide.u32 %d4, %r7, 4; add.u64 %d4, %d3, %d4; ld.global.u32 %r8, [%d4];
  mul.wide.u32 %d5, %r8, %r2; cvt.u64.u32 %d6, %r6; add.u64 %d5, %d5, %d6; shl.b64 %d5, %d5, 2;
  add.u64 %d7, %d1, %d5; ld.global.f32 %f0, [%d7]; add.u64 %d7, %d2, %d5; ld.global.f32 %f1, [%d7];
+ ld.param.u32 %r9, [p_interleaved]; setp.ne.u32 %p, %r9, 0;
+ @%p shl.b64 %d6, %d6, 1; selp.u32 %r10, 1, %r2, %p;
  mul.wide.u32 %d8, %r5, %r0; add.u64 %d8, %d8, %d6; shl.b64 %d8, %d8, 1; add.u64 %d8, %d0, %d8;
- mul.wide.u32 %d9, %r2, 2; add.u64 %d9, %d8, %d9;
+ mul.wide.u32 %d9, %r10, 2; add.u64 %d9, %d8, %d9;
  ld.global.b16 %h0, [%d8]; ld.global.b16 %h1, [%d9]; cvt.f32.f16 %f2, %h0; cvt.f32.f16 %f3, %h1;
  mul.f32 %f4, %f2, %f0; mul.f32 %f5, %f3, %f1; sub.f32 %f4, %f4, %f5;
  mul.f32 %f5, %f2, %f1; fma.rn.f32 %f5, %f3, %f0, %f5;

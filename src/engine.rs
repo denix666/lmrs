@@ -294,7 +294,10 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
                 sampling: req.sampling,
                 sampler,
                 stop_gate: StopGate::new(req.stop),
-                parser: OutputParser::for_request(req.initial_reasoning, &req.tool_schemas),
+                parser: match model.tok.mistral_format() {
+                    Some(format) => OutputParser::for_mistral(format, &req.tool_schemas),
+                    None => OutputParser::for_request(req.initial_reasoning, &req.tool_schemas),
+                },
                 decoder: ByteDecoder::new(),
                 generated: Vec::new(),
                 completion_tokens: 0,

@@ -15,6 +15,9 @@ the catalog can be selected by its path with `--model /path/to/model.gguf`.
 Architecture and tensor formats must be supported by the engine; the GGUF
 extension alone does not establish compatibility.
 
+The catalog also includes Mistral 7B Instruct v0.2/v0.3 and Ministral 3 3B/8B
+Instruct 2512. See [Mistral models](mistral.md) for IDs, tool protocols and validation.
+
 `lmrs --select-model` shows every catalog entry with a status for the selected
 backend, context, slots and current free memory:
 

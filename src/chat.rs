@@ -146,7 +146,7 @@ fn json_for_template(v: &Value) -> String {
 
 /// Transformers overrides Jinja's tojson: Unicode and HTML remain literal,
 /// object insertion order is preserved, and separators include spaces.
-fn json_for_hf_template(value: &Value) -> String {
+pub(crate) fn json_for_hf_template(value: &Value) -> String {
     match value {
         Value::Array(values) => format!(
             "[{}]",
