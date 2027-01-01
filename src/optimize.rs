@@ -105,6 +105,90 @@ struct Planned {
     memory: MemoryPlan,
 }
 
+#[derive(Debug)]
+struct Candidate {
+    selection: String,
+    path: PathBuf,
+    spec: Option<&'static ModelSpec>,
+    n_layers: usize,
+}
+
+impl Candidate {
+    fn catalog(spec: &'static ModelSpec, models_dir: &Path) -> Self {
+        Self {
+            selection: spec.id.into(),
+            path: config::model_path(models_dir, spec.id),
+            spec: Some(spec),
+            n_layers: spec.n_layers,
+        }
+    }
+
+    fn needs_download(&self, models_dir: &Path) -> bool {
+        self.spec
+            .is_some_and(|spec| !download::is_downloaded(spec, models_dir))
+    }
+}
+
+fn select_candidates(
+    query: Option<&str>,
+    models_dir: &Path,
+    hw: &Hardware,
+    gpus: &[GpuInfo],
+    minimum: usize,
+) -> Result<Vec<Candidate>> {
+    let Some(query) = query else {
+        return Ok(model_candidates(hw, gpus, minimum)
+            .into_iter()
+            .map(|spec| Candidate::catalog(spec, models_dir))
+            .collect());
+    };
+    if let Some(spec) = catalog::find_model(query) {
+        ensure!(
+            minimum <= spec.context as usize,
+            "selected model {} supports {} context tokens, below the requested minimum {minimum}",
+            spec.id,
+            spec.context
+        );
+        // Explicit selection bypasses the catalog's capacity screen and family
+        // deduplication. Exact plans still enforce all memory budgets.
+        return Ok(vec![Candidate::catalog(spec, models_dir)]);
+    }
+    let path = Path::new(query).canonicalize().with_context(|| {
+        format!("unknown model or missing GGUF file {query:?}; see `lmrs models`")
+    })?;
+    ensure!(
+        path.is_file(),
+        "model path is not a file: {}",
+        path.display()
+    );
+    let selection = path
+        .to_str()
+        .context("model path is not valid UTF-8")?
+        .to_string();
+    let model = Model::open(&path, MIN_CONTEXT)
+        .with_context(|| format!("cannot optimize local GGUF {}", path.display()))?;
+    ensure!(
+        model.cfg.context_len >= minimum,
+        "selected model supports {} context tokens, below the requested minimum {minimum}",
+        model.cfg.context_len
+    );
+    Ok(vec![Candidate {
+        selection,
+        path,
+        spec: None,
+        n_layers: model.cfg.n_layers,
+    }])
+}
+
+fn candidate_path<'a>(candidates: &'a [Candidate], cfg: &Config) -> Result<&'a Path> {
+    let selection = cfg.model.as_deref().context("missing selected model")?;
+    candidates
+        .iter()
+        .find(|candidate| candidate.selection == selection)
+        .map(|candidate| candidate.path.as_path())
+        .context("profile references a model outside the optimization candidates")
+}
+
 fn confirm(
     input: &mut impl BufRead,
     output: &mut impl Write,
@@ -176,12 +260,12 @@ fn device_groups(gpus: &[GpuInfo], layers: usize) -> Vec<Vec<GpuInfo>> {
     groups
 }
 
-fn fresh_profile(base: &Config, spec: &ModelSpec, hw: &Hardware, context: usize) -> Config {
+fn fresh_profile(base: &Config, candidate: &Candidate, hw: &Hardware, context: usize) -> Config {
     Config {
         host: base.host.clone(),
         port: base.port,
         backend: Backend::Cpu,
-        model: Some(spec.id.into()),
+        model: Some(candidate.selection.clone()),
         ctx_size: context,
         slots: 1,
         threads: hw.physical_cores.max(1).min(hw.logical_cores.max(1)),
@@ -198,19 +282,19 @@ fn fresh_profile(base: &Config, spec: &ModelSpec, hw: &Hardware, context: usize)
 
 fn raw_profiles(
     base: &Config,
-    spec: &ModelSpec,
+    candidate: &Candidate,
     hw: &Hardware,
     gpus: &[GpuInfo],
     context: usize,
 ) -> Vec<Config> {
-    let cpu = fresh_profile(base, spec, hw, context);
+    let cpu = fresh_profile(base, candidate, hw, context);
     let mut profiles = Vec::new();
     for kv in [KvType::F16, KvType::Q8] {
         let mut cfg = cpu.clone();
         cfg.context.kv_cache_type = kv;
         profiles.push(cfg);
     }
-    for group in device_groups(gpus, spec.n_layers) {
+    for group in device_groups(gpus, candidate.n_layers) {
         if group.iter().any(|g| limits(hw, Some(g)) == 0) {
             continue;
         }
@@ -282,6 +366,11 @@ fn freeze_plan(mut cfg: Config, plan: &MemoryPlan) -> Config {
 
 fn plan_profiles(path: &Path, profiles: Vec<Config>) -> Result<Vec<Planned>> {
     let mut model = Model::open(path, MIN_CONTEXT)?;
+    ensure!(
+        model.cfg.context_len >= MIN_CONTEXT,
+        "selected model supports {} context tokens, below the optimizer minimum {MIN_CONTEXT}",
+        model.cfg.context_len
+    );
     let mut planned = Vec::new();
     let mut unique = HashSet::new();
     for cfg in profiles {
@@ -779,7 +868,15 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
     eprintln!(
         "Using current free memory with RAM/VRAM headroom. Other running workloads affect the result."
     );
-    let candidates = model_candidates(&hw, &gpus, minimum);
+    let models_dir = config::ensure_models_dir()?;
+    let candidates = select_candidates(args.model.as_deref(), &models_dir, &hw, &gpus, minimum)?;
+    let fixed_model = args.model.is_some();
+    if fixed_model {
+        eprintln!(
+            "Optimizing only the selected model: {}",
+            candidates[0].selection
+        );
+    }
     let trial_limit = BASE_TRIAL_LIMIT.max(gpus.len() + candidates.len() * 7 + 26);
     eprintln!(
         "Comparing CPU, individual GPUs and supported multi-GPU layouts. Up to {trial_limit} bounded benchmarks."
@@ -788,10 +885,10 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
         !candidates.is_empty(),
         "no catalog model has a plausible memory fit at {minimum} tokens; free memory or use more capable hardware"
     );
-    let models_dir = config::ensure_models_dir()?;
     let missing: Vec<_> = candidates
         .iter()
-        .filter(|m| !download::is_downloaded(m, &models_dir))
+        .filter(|m| m.needs_download(&models_dir))
+        .filter_map(|m| m.spec)
         .collect();
     let mut input = io::stdin().lock();
     let mut output = io::stderr().lock();
@@ -813,10 +910,18 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
         confirm(
             &mut input,
             &mut output,
-            "Allow downloading candidates for comparison? No uses existing models only",
+            if fixed_model {
+                "Download the selected model? No cancels optimization"
+            } else {
+                "Allow downloading candidates for comparison? No uses existing models only"
+            },
             false,
         )?
     };
+    ensure!(
+        !fixed_model || missing.is_empty() || allow_download,
+        "selected model is not downloaded; optimization cancelled; configuration preserved"
+    );
     ensure!(
         confirm(
             &mut input,
@@ -833,20 +938,26 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
     let mut failures = Vec::new();
     let mut trials = 0;
     let mut attempted = HashSet::new();
-    for (model_index, spec) in candidates.iter().enumerate() {
+    for (model_index, candidate) in candidates.iter().enumerate() {
+        let selection = candidate.selection.as_str();
         if trials >= trial_limit - 26 {
             break;
         }
         if model_index > 0
             && best_verified_index(&evaluations).is_some_and(|i| {
                 evaluations[i].responsive()
-                    && capacity_priority(&evaluations[i].config) >= spec.params_b
+                    && candidate.spec.is_some_and(|spec| {
+                        capacity_priority(&evaluations[i].config) >= spec.params_b
+                    })
             })
         {
             continue;
         }
-        let path = config::model_path(&models_dir, spec.id);
-        if !download::is_downloaded(spec, &models_dir) {
+        let path = &candidate.path;
+        if let Some(spec) = candidate
+            .spec
+            .filter(|_| candidate.needs_download(&models_dir))
+        {
             let oversized_partial = std::fs::metadata(models_dir.join(format!("{}.part", spec.id)))
                 .is_ok_and(|metadata| metadata.len() > spec.size_bytes);
             if path.exists() || oversized_partial {
@@ -873,12 +984,13 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
                 }
             }
         }
-        eprintln!("\nPlanning {} at {minimum} tokens...", spec.id);
-        let plans = match plan_profiles(&path, raw_profiles(&base, spec, &hw, &gpus, minimum)) {
+        eprintln!("\nPlanning {selection} at {minimum} tokens...");
+        let plans = match plan_profiles(path, raw_profiles(&base, candidate, &hw, &gpus, minimum)) {
             Ok(plans) => initial_plans(plans, &calibration, calibration.is_empty()),
             Err(error) => {
+                eprintln!("  Cannot plan {selection}: {error:#}");
                 failures.push(Failure {
-                    model: spec.id.into(),
+                    model: selection.into(),
                     profile: "planning".into(),
                     error: format!("{error:#}"),
                 });
@@ -888,7 +1000,7 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
         if plans.is_empty() {
             eprintln!("  No exact memory plan fits the available resources.");
             failures.push(Failure {
-                model: spec.id.into(),
+                model: selection.into(),
                 profile: "capacity".into(),
                 error: "No exact memory plan fits the current resources and context requirement"
                     .into(),
@@ -906,7 +1018,7 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
             trials += 1;
             evaluate(
                 &plan.config,
-                &path,
+                path,
                 trials,
                 trial_limit,
                 &mut evaluations,
@@ -919,16 +1031,7 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
             &mut trials,
             trial_limit,
             2,
-            |cfg| {
-                measure(
-                    cfg,
-                    &config::model_path(
-                        &models_dir,
-                        cfg.model.as_deref().context("missing model")?,
-                    ),
-                    512,
-                )
-            },
+            |cfg| measure(cfg, candidate_path(&candidates, cfg)?, 512),
         );
         if calibration.is_empty() {
             calibration.extend(
@@ -939,24 +1042,20 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
             );
         }
     }
-    best_verified_index(&evaluations).context(
-        "no benchmark passed longer-prompt verification at >=32k; original configuration preserved",
-    )?;
+    best_verified_index(&evaluations).with_context(|| {
+        format!(
+            "no benchmark{} passed longer-prompt verification at >={minimum} tokens; original configuration preserved",
+            if fixed_model { format!(" for {}", candidates[0].selection) } else { String::new() }
+        )
+    })?;
     // Coordinate refinement combines improvements instead of comparing only
     // one-parameter changes to the original profile. Keep a verified fallback.
     for _ in 0..2 {
         let best = best_verified_index(&evaluations).context("missing verified profile")?;
         let winner = evaluations[best].clone();
-        let path = config::model_path(
-            &models_dir,
-            winner
-                .config
-                .model
-                .as_deref()
-                .context("missing selected model")?,
-        );
+        let path = candidate_path(&candidates, &winner.config)?;
         let before = trials;
-        for plan in plan_profiles(&path, refinements(&winner, &hw))? {
+        for plan in plan_profiles(path, refinements(&winner, &hw))? {
             if trials >= trial_limit - 4 {
                 break;
             }
@@ -966,7 +1065,7 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
             trials += 1;
             evaluate(
                 &plan.config,
-                &path,
+                path,
                 trials,
                 trial_limit,
                 &mut evaluations,
@@ -979,16 +1078,7 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
             &mut trials,
             trial_limit,
             3,
-            |cfg| {
-                measure(
-                    cfg,
-                    &config::model_path(
-                        &models_dir,
-                        cfg.model.as_deref().context("missing model")?,
-                    ),
-                    512,
-                )
-            },
+            |cfg| measure(cfg, candidate_path(&candidates, cfg)?, 512),
         );
         if trials == before {
             break;
@@ -1014,15 +1104,25 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
         "  Measured prefill {prefill:.1} tok/s; generation {decode:.2} tok/s (conservative repeats)."
     );
     if selected.responsive() {
-        eprintln!(
-            "  Largest verified model class meeting the interactive targets ({TARGET_DECODE} decode / {TARGET_PREFILL} prefill tok/s)."
-        );
+        if fixed_model {
+            eprintln!(
+                "  Best verified profile for the selected model; meets the interactive targets ({TARGET_DECODE} decode / {TARGET_PREFILL} prefill tok/s)."
+            );
+        } else {
+            eprintln!(
+                "  Largest verified model class meeting the interactive targets ({TARGET_DECODE} decode / {TARGET_PREFILL} prefill tok/s)."
+            );
+        }
     } else {
         eprintln!(
             "  No verified profile met the interactive targets; this is the fastest verified option."
         );
     }
-    eprintln!("  Model class is a catalog capacity heuristic, not a guarantee of answer quality.");
+    if !fixed_model {
+        eprintln!(
+            "  Model class is a catalog capacity heuristic, not a guarantee of answer quality."
+        );
+    }
     let host = if selected.config.host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{}]", selected.config.host)
     } else {
@@ -1044,8 +1144,13 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
         "logical_cores": hw.logical_cores, "available_ram": hw.mem_available_bytes,
         "gpus": gpus.iter().map(|g| serde_json::json!({"index":g.index,"name":g.name,"free_bytes":g.free_bytes,"total_bytes":g.total_bytes})).collect::<Vec<_>>(),
         "selected": selected, "evaluations": evaluations, "failures": failures, "trials": trials,
-        "allow_download": allow_download, "candidates": candidates.iter().map(|m| m.id).collect::<Vec<_>>(),
-        "scope": "Bounded catalog search and short interactive benchmarks; no maximum-context quality guarantee."
+        "allow_download": allow_download, "candidates": candidates.iter().map(|m| &m.selection).collect::<Vec<_>>(),
+        "requested_model": args.model,
+        "scope": if fixed_model {
+            "Bounded hardware-profile search for the selected model and short interactive benchmarks; no maximum-context quality guarantee."
+        } else {
+            "Bounded catalog search and short interactive benchmarks; no maximum-context quality guarantee."
+        }
     });
     let parent = config::config_dir()?;
     std::fs::create_dir_all(&parent)?;
@@ -1158,8 +1263,9 @@ mod tests {
         old.context.ram_memory_mib = Some(1);
         old.context.gpu_layer_split = vec![99];
         let spec = catalog::find_model("qwen3.5-9b-q4_k_m").unwrap();
+        let candidate = Candidate::catalog(spec, Path::new("models"));
         for context in [32768, 65536] {
-            for cfg in raw_profiles(&old, spec, &hardware(), &[], context) {
+            for cfg in raw_profiles(&old, &candidate, &hardware(), &[], context) {
                 cfg.validate().unwrap();
                 assert_eq!((cfg.ctx_size, cfg.slots, cfg.threads), (context, 1, 12));
                 assert_eq!((cfg.host.as_str(), cfg.port), ("127.0.0.2", 9090));
@@ -1176,7 +1282,8 @@ mod tests {
         let hw = hardware();
         let cards = [gpu(2, 8), gpu(5, 24), gpu(9, 16)];
         let spec = catalog::find_model("qwen3.6-35b-a3b-q4_k_m").unwrap();
-        let profiles = raw_profiles(&Config::default(), spec, &hw, &cards, MIN_CONTEXT);
+        let candidate = Candidate::catalog(spec, Path::new("models"));
+        let profiles = raw_profiles(&Config::default(), &candidate, &hw, &cards, MIN_CONTEXT);
         let selections: HashSet<_> = profiles
             .iter()
             .filter_map(|cfg| cfg.context.gpu_devices.as_deref())
@@ -1236,6 +1343,110 @@ mod tests {
         assert!(candidates.iter().any(|m| m.id == "qwen3.5-2b-q4_k_m"));
         assert!(candidates.iter().all(|m| m.params_b < 14.0));
         assert!(model_candidates(&hardware(), &[gpu(7, 80)], 1 << 20).is_empty());
+    }
+
+    #[test]
+    fn fixed_catalog_selection_preserves_quantization_without_capacity_fallback() {
+        let mut hw = hardware();
+        hw.mem_available_bytes = 128 * MIB;
+        let models_dir = Path::new("models");
+        assert!(
+            select_candidates(None, models_dir, &hw, &[], MIN_CONTEXT)
+                .unwrap()
+                .is_empty()
+        );
+        let spec = catalog::find_model("qwen3-4b-q8_0").unwrap();
+        for query in [spec.id, spec.filename, spec.name] {
+            let candidates =
+                select_candidates(Some(query), models_dir, &hw, &[], MIN_CONTEXT).unwrap();
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].selection, spec.id);
+            for cfg in raw_profiles(&Config::default(), &candidates[0], &hw, &[], MIN_CONTEXT) {
+                assert_eq!(cfg.model.as_deref(), Some(spec.id));
+                assert_eq!(
+                    candidate_path(&candidates, &cfg).unwrap(),
+                    config::model_path(models_dir, spec.id)
+                );
+            }
+        }
+        assert!(
+            select_candidates(Some(spec.id), models_dir, &hw, &[], 65536)
+                .unwrap_err()
+                .to_string()
+                .contains("below the requested minimum")
+        );
+        assert!(
+            select_candidates(Some("unknown-model-id"), models_dir, &hw, &[], MIN_CONTEXT).is_err()
+        );
+    }
+
+    #[test]
+    fn local_model_uses_exact_metadata_and_keeps_its_path_through_refinement() {
+        let path = crate::test_fixture::hybrid_dense_model_with_context(true, 65536);
+        let models_dir = path.parent().unwrap().join("unused-catalog");
+        let candidates =
+            select_candidates(path.to_str(), &models_dir, &hardware(), &[], MIN_CONTEXT).unwrap();
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert_eq!(candidate.path, path.canonicalize().unwrap());
+        assert_eq!(candidate.selection, candidate.path.to_str().unwrap());
+        assert_eq!(candidate.n_layers, 4);
+        assert!(candidate.spec.is_none());
+        assert!(!candidate.needs_download(&models_dir));
+        let profiles = raw_profiles(&Config::default(), candidate, &hardware(), &[], MIN_CONTEXT);
+        let plans = plan_profiles(&candidate.path, profiles).unwrap();
+        assert!(!plans.is_empty());
+        let mut best = evaluation(&candidate.selection, 100.0, 12.0);
+        best.config = plans[0].config.clone();
+        best.measurements[0].memory = plans[0].memory.clone();
+        let refined = plan_profiles(
+            candidate_path(&candidates, &best.config).unwrap(),
+            refinements(&best, &hardware()),
+        )
+        .unwrap();
+        assert!(refined.iter().any(|p| p.config.ctx_size == 65536));
+        for plan in refined {
+            assert_eq!(
+                plan.config.model.as_deref(),
+                Some(candidate.selection.as_str())
+            );
+            assert!(plan.config.ctx_size >= MIN_CONTEXT);
+            assert_eq!(
+                candidate_path(&candidates, &plan.config).unwrap(),
+                candidate.path
+            );
+        }
+        best.config.model = Some("qwen3.5-2b-q4_k_m".into());
+        assert!(candidate_path(&candidates, &best.config).is_err());
+        assert!(
+            select_candidates(path.to_str(), &models_dir, &hardware(), &[], 131072)
+                .unwrap_err()
+                .to_string()
+                .contains("below the requested minimum")
+        );
+    }
+
+    #[test]
+    fn fixed_local_model_rejects_small_context_and_non_model_paths() {
+        let path = crate::test_fixture::hybrid_dense_model(false);
+        let directory = path.parent().unwrap();
+        let error =
+            select_candidates(path.to_str(), directory, &hardware(), &[], MIN_CONTEXT).unwrap_err();
+        assert!(error.to_string().contains("below the requested minimum"));
+        assert!(
+            select_candidates(directory.to_str(), directory, &hardware(), &[], MIN_CONTEXT)
+                .unwrap_err()
+                .to_string()
+                .contains("not a file")
+        );
+        let invalid = path.with_extension("invalid.gguf");
+        std::fs::write(&invalid, b"not a GGUF model").unwrap();
+        assert!(
+            select_candidates(invalid.to_str(), directory, &hardware(), &[], MIN_CONTEXT)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot optimize local GGUF")
+        );
     }
 
     fn evaluation(id: &str, prefill: f64, decode: f64) -> Evaluation {

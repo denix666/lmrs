@@ -14,7 +14,7 @@ pub struct Config {
     pub backend: crate::backend::Backend,
     /// CUDA device ordinal (as shown by detect).
     pub gpu_device: usize,
-    /// Selected catalog model id. `None` until the user picks one.
+    /// Selected catalog model id or absolute local GGUF path. `None` until selected.
     pub model: Option<String>,
     /// Address the OpenAI-compatible HTTP server binds to.
     pub host: String,

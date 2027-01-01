@@ -6,6 +6,8 @@
 
 For automatic model and hardware-profile selection with measured performance
 and context of at least 32k, use [the optimization wizard](optimize.md).
+To tune a specific model, use `lmrs --optimize --model <id-or-path>`; the wizard
+keeps that model and benchmarks its hardware settings.
 
 `lmrs models` lists the built-in catalog. It is a curated list of specific GGUF
 artifacts, not a live search across Hugging Face. A supported local GGUF outside

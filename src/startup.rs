@@ -16,8 +16,8 @@ use std::time::Instant;
 
 #[derive(Args, Debug, Default)]
 pub struct ServerArgs {
-    /// Find and benchmark a fresh hardware profile (minimum 32k), back up config and start
-    #[arg(long, conflicts_with_all = ["memory_plan", "select_model", "select_backend", "model", "backend", "gpu_device", "gpu_devices", "gpu_split", "gpu_layers", "gpu_memory_mib_per_device", "gpu_layer_split", "gpu_transfer", "rope_scaling", "rope_factor", "rope_original_ctx", "yarn_beta_fast", "yarn_beta_slow", "yarn_attention_factor", "kv_cache_type", "gpu_weight_type", "ram_offload", "no_ram_offload", "gpu_memory_mib", "ram_memory_mib", "attention_block_size", "slots", "threads", "thinking", "no_thinking"])]
+    /// Benchmark a fresh hardware profile (minimum 32k); optionally fix the model with --model
+    #[arg(long, conflicts_with_all = ["memory_plan", "select_model", "select_backend", "backend", "gpu_device", "gpu_devices", "gpu_split", "gpu_layers", "gpu_memory_mib_per_device", "gpu_layer_split", "gpu_transfer", "rope_scaling", "rope_factor", "rope_original_ctx", "yarn_beta_fast", "yarn_beta_slow", "yarn_attention_factor", "kv_cache_type", "gpu_weight_type", "ram_offload", "no_ram_offload", "gpu_memory_mib", "ram_memory_mib", "attention_block_size", "slots", "threads", "thinking", "no_thinking"])]
     pub optimize: bool,
     /// Print a capacity plan without allocating caches, saving config or serving
     #[arg(long)]

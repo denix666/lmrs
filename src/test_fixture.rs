@@ -41,14 +41,18 @@ pub fn hybrid_model(quantized: bool) -> PathBuf {
 }
 
 pub fn hybrid_model_variant(quantized: bool, wide_delta: bool) -> PathBuf {
-    hybrid_fixture(quantized, wide_delta, false)
+    hybrid_fixture(quantized, wide_delta, false, 256)
 }
 
 pub fn hybrid_dense_model(quantized: bool) -> PathBuf {
-    hybrid_fixture(quantized, false, true)
+    hybrid_dense_model_with_context(quantized, 256)
 }
 
-fn hybrid_fixture(quantized: bool, wide_delta: bool, dense: bool) -> PathBuf {
+pub fn hybrid_dense_model_with_context(quantized: bool, context: u32) -> PathBuf {
+    hybrid_fixture(quantized, false, true, context)
+}
+
+fn hybrid_fixture(quantized: bool, wide_delta: bool, dense: bool, context: u32) -> PathBuf {
     let key_heads = if wide_delta {
         16
     } else if dense {
@@ -67,7 +71,7 @@ fn hybrid_fixture(quantized: bool, wide_delta: bool, dense: bool) -> PathBuf {
     add("general.architecture", V::String(arch.into()));
     for (key, n) in [
         ("block_count", 4),
-        ("context_length", 256),
+        ("context_length", context),
         ("embedding_length", 32),
         ("attention.head_count", 4),
         ("attention.head_count_kv", 1),

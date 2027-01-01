@@ -31,6 +31,44 @@ already owns that address, stop that instance first; see [service controls](syst
 This is checked before downloads and benchmarks. Other workloads continue to
 consume RAM/VRAM and affect which profiles fit.
 
+## Optimize a specific model
+
+Fix a catalog model, including its quantization, while letting the wizard choose
+its hardware settings:
+
+```bash
+lmrs --optimize --model qwen3.5-9b-q4_k_m
+```
+
+For a supported local GGUF outside the catalog:
+
+```bash
+lmrs --optimize --model ./models/custom.gguf
+```
+
+Relative paths are resolved once and saved as absolute paths. The local file's
+architecture, tensors and native context capacity are validated before measurements.
+The engine must support the model; a `.gguf` extension alone is not sufficient.
+
+`lmrs serve --optimize --model <id-or-path>` and
+`lmrs run <id-or-path> --optimize` are equivalent entrypoints. Add
+`--ctx-size 64k` to require at least 65536 tokens; the default floor remains 32768.
+
+Only the specified model is benchmarked. CPU/GPU placement, threads, cache and
+weight formats, slots and context are tuned using the same measured-profile
+search. Catalog family deduplication and approximate capacity screening do not
+replace the selected artifact; exact memory plans still enforce resource budgets.
+Missing catalog weights require download approval; declining cancels optimization.
+Local files are used directly without downloads.
+
+If the model cannot meet the minimum context, fit the memory budget or pass
+verification, optimization fails with the existing configuration preserved. A
+slow but verified model can still be recommended, with its measured rates shown.
+The wizard never substitutes another model. Applying the recommendation still
+requires confirmation and creates the usual configuration backup after successful
+engine initialization. Saved compute settings, including the saved model, remain
+ignored; only the explicit model argument fixes the selection.
+
 ## What happens
 
 1. Detect the available CPU threads, physical cores, RAM and supported CUDA
@@ -41,10 +79,12 @@ consume RAM/VRAM and affect which profiles fit.
 2. Form an optimistic shortlist from the supported catalog at the requested
    context minimum. Prefer compact quantizations within a model class, and
    include a compact baseline before larger classes. Actual tensor-based memory
-   plans determine which configurations can run.
+    plans determine which configurations can run. With an explicit model argument,
+    use only that catalog artifact or local file instead.
 3. Show missing candidates and their download sizes. Downloads require approval
    and happen only as candidates are needed. Declining uses existing model files.
-   Files with unexpected sizes are preserved rather than replaced by the wizard.
+    Files with unexpected sizes are preserved rather than replaced by the wizard.
+    For a fixed missing model, declining the download cancels the wizard.
 4. Benchmark viable CPU, single-GPU and multi-GPU profiles. Each probe is a
    separate process, with its own thread pool and CUDA allocations, and a
    120-second limit. Failed profiles are skipped.
@@ -138,7 +178,9 @@ after the atomic commit is reported with the installed state; the backup remains
 available for recovery.
 
 A timestamped `optimization_*.json` report records hardware, candidates,
-measurements, failed trials and the selected settings. A report may remain if
+measurements, failed trials and the selected settings. `requested_model` records
+the explicit model argument, or `null` for automatic catalog selection. Local
+candidate and configuration paths are absolute. A report may remain if
 later startup fails; it is a measurement record, not evidence that a configuration
 was committed. Subsequent ordinary launches use the saved profile directly.
 
@@ -147,12 +189,24 @@ over `config.toml`, then start the server normally.
 
 ## Validation
 
-The CPU-only and CPU/CUDA builds each passed 69 ordinary tests. Optimizer-specific
+The CPU-only and CPU/CUDA builds each passed 73 ordinary tests. Optimizer-specific
 checks cover CPU-only/low-memory cases, nonzero GPU ordinals, asymmetric GPU
 capacities, multi-GPU mode generation, measured GPU calibration, the 32k floor,
 longer-prompt fallback selection, cancellation, raw backups, timestamp collisions,
 concurrent configuration edits, writer locks and configuration symlinks. Linux
 resource tests cover multiple CPU sockets and hierarchical cgroup v2 memory limits.
+Fixed-model regressions cover all CLI entrypoints, catalog aliases and exact
+quantization selection, low-memory selection without substitution, local GGUF
+validation, native context limits, path retention through exact planning and
+refinement, and rejection of profiles outside the selected candidate set.
+
+A terminal-driven fixed-model acceptance run used a small supported local GGUF
+with CUDA hidden and isolated configuration. It completed 22 probes, retained the
+same model throughout, resolved a relative symlink path, preserved the exact old
+configuration in a backup, and served an HTTP completion after applying the
+profile. Negative checks covered catalog IDs/aliases, all three entrypoints,
+download cancellation, invalid files and context limits. This checks the wizard's
+workflow, not trained-model quality or physical GPU performance.
 
 A full terminal-driven run on an i7-10850H and Quadro P620 used existing local
 models and declined additional downloads. The starting test config deliberately

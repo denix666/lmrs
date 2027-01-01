@@ -82,8 +82,8 @@ enum Commands {
     Serve(ServerArgs),
     /// Select a model (downloading if needed), save config and start the server
     Run {
-        /// Catalog model id
-        #[arg(value_name = "MODEL", conflicts_with_all = ["model", "select_model", "optimize"])]
+        /// Catalog model id or path to a local GGUF file
+        #[arg(value_name = "MODEL", conflicts_with_all = ["model", "select_model"])]
         selection: String,
         #[command(flatten)]
         options: ServerArgs,
@@ -388,10 +388,44 @@ mod cli_tests {
             vec!["lmrs", "--optimize", "--backend", "cpu"],
             vec!["lmrs", "--optimize", "--threads", "2"],
             vec!["lmrs", "--optimize", "--memory-plan"],
-            vec!["lmrs", "--optimize", "--model", "example"],
-            vec!["lmrs", "run", "example", "--optimize"],
+            vec!["lmrs", "--optimize", "--model", "example", "--threads", "2"],
+            vec!["lmrs", "run", "example", "--optimize", "--select-model"],
         ] {
             assert!(Cli::try_parse_from(arguments).is_err());
+        }
+    }
+
+    #[test]
+    fn optimize_accepts_fixed_catalog_and_local_models_in_all_entrypoints() {
+        for selection in ["qwen3.5-9b-q4_k_m", "./models/custom model.gguf"] {
+            for prefix in [
+                vec!["lmrs"],
+                vec!["lmrs", "serve"],
+                vec!["lmrs", "run", selection],
+            ] {
+                let mut args = prefix.clone();
+                args.extend(["--optimize", "--ctx-size", "64k"]);
+                if prefix.len() < 3 {
+                    args.extend(["--model", selection]);
+                }
+                let cli = Cli::try_parse_from(args).unwrap();
+                let options = match cli.command {
+                    None => cli.server,
+                    Some(Commands::Serve(options)) => options,
+                    Some(Commands::Run {
+                        selection: parsed,
+                        mut options,
+                    }) => {
+                        assert_eq!(parsed, selection);
+                        options.model = Some(parsed);
+                        options
+                    }
+                    _ => panic!("expected server command"),
+                };
+                assert!(options.optimize);
+                assert_eq!(options.model.as_deref(), Some(selection));
+                assert_eq!(options.ctx_size, Some(65536));
+            }
         }
     }
 
