@@ -340,6 +340,24 @@ STORE:
 DONE: ret;
 }
 
+// Initialize reusable online-attention state without a host-to-device copy.
+.visible .entry init_attention(
+ .param .u64 p_maxima, .param .u64 p_sums, .param .u64 p_acc,
+ .param .u32 p_rows, .param .u32 p_n
+) {
+ .reg .pred %p; .reg .b32 %r<6>; .reg .b64 %d<5>; .reg .f32 %f0,%f1;
+ ld.param.u64 %d0,[p_maxima]; ld.param.u64 %d1,[p_sums]; ld.param.u64 %d2,[p_acc];
+ ld.param.u32 %r0,[p_rows]; ld.param.u32 %r1,[p_n];
+ mov.u32 %r2,%ctaid.x; mov.u32 %r3,%ntid.x; mov.u32 %r4,%tid.x; mad.lo.u32 %r2,%r2,%r3,%r4;
+ setp.ge.u32 %p,%r2,%r1; @%p bra DONE;
+ mul.wide.u32 %d3,%r2,4; add.u64 %d2,%d2,%d3; mov.f32 %f0,0f00000000;
+ st.global.f32 [%d2],%f0;
+ setp.ge.u32 %p,%r2,%r0; @%p bra DONE;
+ add.u64 %d0,%d0,%d3; add.u64 %d1,%d1,%d3; mov.f32 %f1,0fFF800000;
+ st.global.f32 [%d0],%f1; st.global.f32 [%d1],%f0;
+DONE: ret;
+}
+
 // Merge one attention block using exp(new_block_max - running_max) scaling.
 .visible .entry merge_attention(.param .u64 p_acc, .param .u64 p_block, .param .u64 p_alpha, .param .u32 p_hd, .param .u32 p_n) {
  .reg .pred %p; .reg .b32 %r<8>; .reg .b64 %d<8>; .reg .f32 %f<4>;

@@ -467,6 +467,7 @@ async fn metrics(State(state): State<AppState>) -> Json<Value> {
     let mut snapshot = state.engine.runtime.snapshot();
     snapshot["ready"] = json!(state.engine.is_ready());
     snapshot["version"] = json!(env!("CARGO_PKG_VERSION"));
+    snapshot["tokenizer_cache"] = json!(state.engine.tokenizer.cache_stats());
     Json(snapshot)
 }
 

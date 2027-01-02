@@ -36,6 +36,7 @@ mod serving;
 mod startup;
 #[cfg(test)]
 mod test_fixture;
+mod token_cache;
 mod tokenizer;
 
 use anyhow::{Context, Result, anyhow, bail};

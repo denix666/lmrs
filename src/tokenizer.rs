@@ -1,7 +1,8 @@
 use crate::gguf::Gguf;
 use anyhow::{Context, Result, ensure};
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::LazyLock;
 use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 
@@ -20,7 +21,7 @@ pub struct Tokenizer {
     bos_id: Option<u32>,
     eos_ids: Vec<u32>,
     add_bos: bool,
-    cache: Mutex<HashMap<String, Vec<u32>>>,
+    cache: crate::token_cache::TokenCache,
 }
 
 impl Tokenizer {
@@ -197,7 +198,7 @@ impl Tokenizer {
             bos_id,
             eos_ids,
             add_bos,
-            cache: Mutex::new(HashMap::new()),
+            cache: crate::token_cache::TokenCache::default(),
         })
     }
 
@@ -210,6 +211,9 @@ impl Tokenizer {
     }
     pub fn protocol(&self) -> crate::protocol::Protocol {
         self.protocol
+    }
+    pub fn cache_stats(&self) -> crate::token_cache::CacheStats {
+        self.cache.stats()
     }
     pub fn bos_id(&self) -> Option<u32> {
         self.bos_id
@@ -249,6 +253,13 @@ impl Tokenizer {
         let mut pos = 0usize;
         let mut prefix = true;
         while pos < text.len() {
+            let Some(relative) = text.as_bytes()[pos..]
+                .iter()
+                .position(|&byte| byte == b'<' || byte == b'[')
+            else {
+                break;
+            };
+            pos += relative;
             if let Some((sp, id)) = self.match_special(&text[pos..]) {
                 if normal_start < pos {
                     self.encode_fragment(&text[normal_start..pos], prefix, &mut ids);
@@ -258,8 +269,7 @@ impl Tokenizer {
                 pos += sp.len();
                 normal_start = pos;
             } else {
-                let ch = text[pos..].chars().next().unwrap();
-                pos += ch.len_utf8();
+                pos += 1;
             }
         }
         if normal_start < text.len() {
@@ -293,30 +303,28 @@ impl Tokenizer {
             pretokenize(text, self.qwen35)
         };
         for piece in pieces {
-            let cached = {
-                let cache = self.cache.lock().unwrap();
-                cache.get(piece).cloned()
-            };
-            if let Some(ids) = cached {
+            if let Some(ids) = self.cache.get(piece) {
                 out.extend_from_slice(&ids);
                 continue;
             }
             let ids = self.bpe(piece);
-            {
-                let mut cache = self.cache.lock().unwrap();
-                if cache.len() > 100_000 {
-                    cache.clear();
-                }
-                cache.insert(piece.to_string(), ids.clone());
-            }
             out.extend_from_slice(&ids);
+            self.cache.insert(piece, ids);
         }
     }
 
+    #[inline]
     fn bpe(&self, piece: &str) -> Vec<u32> {
         if let Some(&id) = self.direct_tokens.get(piece.as_bytes()) {
             return vec![id];
         }
+        if piece.len() >= 64 && piece.len() < u32::MAX as usize {
+            return self.bpe_heap(piece);
+        }
+        self.bpe_small(piece)
+    }
+
+    fn bpe_small(&self, piece: &str) -> Vec<u32> {
         let mut parts: Vec<u32> = piece
             .bytes()
             .map(|b| self.byte_token_ids[b as usize])
@@ -347,6 +355,110 @@ impl Tokenizer {
             parts = next;
         }
         parts
+    }
+
+    #[inline(never)]
+    fn bpe_heap(&self, piece: &str) -> Vec<u32> {
+        const NONE: u32 = u32::MAX;
+        struct Symbol {
+            token: u32,
+            previous: u32,
+            next: u32,
+        }
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct Merge {
+            rank: u32,
+            left: u32,
+            right: u32,
+            left_token: u32,
+            right_token: u32,
+            merged: u32,
+        }
+        let mut symbols = piece
+            .bytes()
+            .enumerate()
+            .map(|(i, byte)| Symbol {
+                token: self.byte_token_ids[byte as usize],
+                previous: if i == 0 { NONE } else { i as u32 - 1 },
+                next: if i + 1 == piece.len() {
+                    NONE
+                } else {
+                    i as u32 + 1
+                },
+            })
+            .collect::<Vec<_>>();
+        let candidate = |left: u32, right: u32, symbols: &[Symbol]| {
+            let pair = (symbols[left as usize].token, symbols[right as usize].token);
+            self.merges.get(&pair).map(|&(rank, merged)| Merge {
+                rank,
+                left,
+                right,
+                left_token: pair.0,
+                right_token: pair.1,
+                merged,
+            })
+        };
+        let valid = |merge: &Merge, symbols: &[Symbol]| {
+            let left = &symbols[merge.left as usize];
+            let right = &symbols[merge.right as usize];
+            left.token == merge.left_token
+                && right.token == merge.right_token
+                && left.next == merge.right
+        };
+        let mut queue = BinaryHeap::new();
+        for i in 1..symbols.len() {
+            if let Some(merge) = candidate(i as u32 - 1, i as u32, &symbols) {
+                queue.push(Reverse(merge));
+            }
+        }
+        let mut pending = Vec::new();
+        let mut remaining = symbols.len();
+        while let Some(Reverse(first)) = queue.pop() {
+            if !valid(&first, &symbols) {
+                continue;
+            }
+            let rank = first.rank;
+            let mut current = Some(first);
+            // Merge every occurrence of the selected pair, left to right, before
+            // exposing new neighbors. This also preserves non-topological tables.
+            while let Some(merge) = current.take() {
+                if valid(&merge, &symbols) {
+                    let previous = symbols[merge.left as usize].previous;
+                    let next = symbols[merge.right as usize].next;
+                    symbols[merge.left as usize].token = merge.merged;
+                    symbols[merge.left as usize].next = next;
+                    symbols[merge.right as usize].token = NONE;
+                    if next != NONE {
+                        symbols[next as usize].previous = merge.left;
+                    }
+                    remaining -= 1;
+                    if previous != NONE {
+                        if let Some(new) = candidate(previous, merge.left, &symbols) {
+                            pending.push(new);
+                        }
+                    }
+                    if next != NONE {
+                        if let Some(new) = candidate(merge.left, next, &symbols) {
+                            pending.push(new);
+                        }
+                    }
+                }
+                if queue.peek().is_some_and(|Reverse(next)| next.rank == rank) {
+                    current = queue.pop().map(|Reverse(merge)| merge);
+                }
+            }
+            queue.extend(pending.drain(..).map(Reverse));
+        }
+        drop(queue);
+        drop(pending);
+        let mut result = Vec::with_capacity(remaining);
+        let mut next = 0u32;
+        while next != NONE {
+            let symbol = &symbols[next as usize];
+            result.push(symbol.token);
+            next = symbol.next;
+        }
+        result
     }
 
     /// Decode ids to a lossy UTF-8 string.
@@ -776,6 +888,137 @@ fn len_bytes(s: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_bpe(tokenizer: &Tokenizer, piece: &str) -> Vec<u32> {
+        if let Some(&id) = tokenizer.direct_tokens.get(piece.as_bytes()) {
+            return vec![id];
+        }
+        let mut parts = piece
+            .bytes()
+            .map(|byte| tokenizer.byte_token_ids[byte as usize])
+            .collect::<Vec<_>>();
+        while parts.len() > 1 {
+            let mut best = None;
+            for i in 0..parts.len() - 1 {
+                if let Some(&(rank, _)) = tokenizer.merges.get(&(parts[i], parts[i + 1])) {
+                    if best.is_none_or(|(previous, _)| rank < previous) {
+                        best = Some((rank, i));
+                    }
+                }
+            }
+            let Some((_, index)) = best else {
+                break;
+            };
+            let pair = (parts[index], parts[index + 1]);
+            let merged = tokenizer.merges[&pair].1;
+            let mut next = Vec::with_capacity(parts.len());
+            let mut i = 0;
+            while i < parts.len() {
+                if i + 1 < parts.len() && (parts[i], parts[i + 1]) == pair {
+                    next.push(merged);
+                    i += 2;
+                } else {
+                    next.push(parts[i]);
+                    i += 1;
+                }
+            }
+            parts = next;
+        }
+        parts
+    }
+
+    #[test]
+    fn heap_and_short_bpe_preserve_rank_rounds_and_overlapping_pairs() {
+        let path = crate::test_fixture::hybrid_dense_model(false);
+        let mut tokenizer = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+        let mut words = std::collections::BTreeMap::new();
+        for byte in b"abc" {
+            words.insert(vec![*byte], tokenizer.byte_token_ids[*byte as usize]);
+        }
+        let mut id = tokenizer.vocab_size() as u32;
+        for len in 2..=5 {
+            for n in 0..3usize.pow(len) {
+                let mut value = n;
+                let word = (0..len)
+                    .map(|_| {
+                        let byte = b"abc"[value % 3];
+                        value /= 3;
+                        byte
+                    })
+                    .collect::<Vec<_>>();
+                words.insert(word, id);
+                id += 1;
+            }
+        }
+        let mut pairs = Vec::new();
+        for (word, &id) in &words {
+            for split in 1..word.len() {
+                pairs.push(((words[&word[..split]], words[&word[split..]]), id));
+            }
+        }
+        for scrambled in [false, true] {
+            tokenizer.merges.clear();
+            for (i, (pair, id)) in pairs.iter().enumerate() {
+                let rank = if scrambled {
+                    (i * 7919 % 104729) as u32
+                } else {
+                    i as u32
+                };
+                tokenizer.merges.insert(*pair, (rank, *id));
+            }
+            for length in [1, 7, 63, 64, 257, 1024] {
+                for piece in [
+                    "a".repeat(length),
+                    (0..length)
+                        .map(|i| b"abc"[(i * 53 + i / 7) % 3] as char)
+                        .collect::<String>(),
+                ] {
+                    assert_eq!(
+                        tokenizer.bpe(&piece),
+                        reference_bpe(&tokenizer, &piece),
+                        "length={length}, scrambled={scrambled}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release tokenizer microbenchmark; requires LMRS_TOKENIZER_MODEL"]
+    fn benchmark_bpe_paths() {
+        use std::{hint::black_box, time::Instant};
+        let path = std::env::var("LMRS_TOKENIZER_MODEL").unwrap();
+        let tokenizer =
+            Tokenizer::from_gguf(&Gguf::open(std::path::Path::new(&path)).unwrap()).unwrap();
+        let pieces = [
+            "small_identifier".to_string(),
+            "这是一个用于验证分词性能和完整性的中文示例".repeat(200),
+            (0..16384)
+                .map(|i| (b'a' + ((i * 7919 + i / 17) % 26) as u8) as char)
+                .collect::<String>(),
+        ];
+        for piece in pieces {
+            assert_eq!(reference_bpe(&tokenizer, &piece), tokenizer.bpe(&piece));
+            let rounds = if piece.len() < 64 { 10000 } else { 8 };
+            let start = Instant::now();
+            for _ in 0..rounds {
+                black_box(reference_bpe(&tokenizer, black_box(&piece)));
+            }
+            let baseline = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            for _ in 0..rounds {
+                black_box(tokenizer.bpe(black_box(&piece)));
+            }
+            let optimized = start.elapsed().as_secs_f64();
+            println!(
+                "BPE bytes={} baseline_us={:.2} optimized_us={:.2} speedup={:.3}",
+                piece.len(),
+                baseline * 1e6 / rounds as f64,
+                optimized * 1e6 / rounds as f64,
+                baseline / optimized
+            );
+        }
+    }
     #[test]
     #[ignore = "requires LMRS_QWEN35_REFERENCE with official tokenizer/template vectors"]
     fn official_qwen35_tokenizer_and_template_vectors() {

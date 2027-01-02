@@ -11,6 +11,15 @@ use serde::{Deserialize, Serialize};
 pub const PREFILL: usize = 128;
 pub const RESERVE: usize = 256 * 1024 * 1024;
 
+/// Host-side logits, grammar mask and reusable sampler buffers for every slot,
+/// plus repetition sets and the shared tokenizer cache's estimated byte budget.
+pub(crate) fn generation_workspace(c: &ModelConfig, slots: usize) -> Result<usize> {
+    product(&[slots, c.vocab_size, 28])?
+        .checked_add(product(&[slots, 16 * 1024])?)
+        .and_then(|bytes| bytes.checked_add(crate::token_cache::BUDGET))
+        .context("generation workspace size overflow")
+}
+
 pub fn product(values: &[usize]) -> Result<usize> {
     values.iter().try_fold(1usize, |a, &b| {
         a.checked_mul(b).context("memory size overflow")
@@ -167,8 +176,10 @@ impl MemoryPlan {
             (0, c.n_layers, 0)
         };
         let ram_kv = product(&[per_layer, ram_layers])?;
+        let generation = generation_workspace(c, slots)?;
         let ram_base = model_file
             .checked_add(RESERVE)
+            .and_then(|v| v.checked_add(generation))
             .and_then(|v| v.checked_add(upload_scratch))
             .and_then(|v| v.checked_add(if cuda { staging } else { workspace }))
             .context("RAM size overflow")?;

@@ -73,6 +73,7 @@ See [CUDA](cuda.md), [multi-GPU execution](multi-gpu.md), and
 | `quant.rs` | Block formats and scalar dequantizers for Q4_K, Q5_K, Q6_K, Q8_0. |
 | `kernels.rs` | Fused quantized decode kernels, panel-dequantized Rust GEMM, checked strided GEMM, runtime CPU dispatch. |
 | `tokenizer.rs` | GGUF BPE, Qwen pre-tokenization/NFC, Tekken Unicode segmentation and special tokens. |
+| `token_cache.rs` | Byte-bounded sharded exact-piece cache and cache metrics. |
 | `sentencepiece.rs` | Mistral SentencePiece BPE from GGUF vocabulary scores, metaspace and byte fallback. |
 | `mistral.rs` | Mistral text templates, tool-result association and streaming native tool-call parsing. |
 | `model.rs` | Model loading, dense CPU inference, backend dispatch, cache lifecycle and tiled attention. |

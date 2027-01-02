@@ -21,7 +21,7 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 use half::f16;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 const PTX: &str = concat!(
@@ -230,6 +230,73 @@ struct CudaWorker {
     layers: Vec<Layer>,
     rope: Rope,
     cache: Vec<LayerCache>,
+    functions: Mutex<HashMap<String, CudaFunction>>,
+    attention_scratch: Mutex<AttentionScratch>,
+}
+
+#[derive(Default)]
+struct AttentionScratch {
+    scores: Option<CudaSlice<f32>>,
+    probs: Option<CudaSlice<f16>>,
+    alpha: Option<CudaSlice<f32>>,
+    heads: Option<CudaSlice<f32>>,
+    maxima: Option<CudaSlice<f32>>,
+    sums: Option<CudaSlice<f32>>,
+    acc: Option<CudaSlice<f32>>,
+}
+
+impl AttentionScratch {
+    fn planned_bytes(&self, rows: usize, tile: usize, group: usize, hd: usize) -> Result<usize> {
+        let state_rows = product(&[rows, group])?;
+        let state_elements = product(&[state_rows, hd])?;
+        let scores = product(&[rows, tile])?;
+        let mut bytes = product(&[scores.max(self.probs.as_ref().map_or(0, |b| b.len())), 2])?;
+        for (buffer, needed) in [
+            (&self.scores, scores),
+            (&self.alpha, rows),
+            (&self.heads, product(&[rows, hd])?),
+            (&self.maxima, state_rows),
+            (&self.sums, state_rows),
+            (&self.acc, state_elements),
+        ] {
+            bytes = bytes
+                .checked_add(product(&[
+                    needed.max(buffer.as_ref().map_or(0, |b| b.len())),
+                    4,
+                ])?)
+                .context("attention workspace size overflow")?;
+        }
+        Ok(bytes)
+    }
+    fn grow<T: cudarc::driver::DeviceRepr>(
+        buffer: &mut Option<CudaSlice<T>>,
+        stream: &Arc<CudaStream>,
+        needed: usize,
+    ) -> Result<()> {
+        if buffer.as_ref().is_none_or(|buffer| buffer.len() < needed) {
+            // Retire the old allocation before growing. All uses are enqueued on
+            // this worker's stream and cudarc preserves stream/event lifetimes.
+            drop(buffer.take());
+            // SAFETY: attention overwrites each active element before reading it.
+            *buffer = Some(unsafe { stream.alloc(needed)? });
+        }
+        Ok(())
+    }
+    fn bytes(&self) -> usize {
+        [
+            self.scores.as_ref(),
+            self.alpha.as_ref(),
+            self.heads.as_ref(),
+            self.maxima.as_ref(),
+            self.sums.as_ref(),
+            self.acc.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|buffer| buffer.len() * 4)
+        .sum::<usize>()
+            + self.probs.as_ref().map_or(0, |buffer| buffer.len() * 2)
+    }
 }
 
 impl Drop for CudaWorker {
@@ -615,6 +682,7 @@ fn prepare(
             host_scratch,
             RESERVE,
             staging,
+            crate::memory::generation_workspace(&model.cfg, slots)?,
         ]
         .into_iter()
         .try_fold(0usize, |a, b| {
@@ -789,6 +857,8 @@ fn parallel_executors(
             slots,
             blas,
             module: ctx.load_module(Ptx::from_src(PTX))?,
+            functions: Mutex::new(HashMap::new()),
+            attention_scratch: Mutex::new(AttentionScratch::default()),
             embedding: None,
             output: None,
             output_norm: stream.null()?,
@@ -1318,6 +1388,8 @@ impl CudaWorker {
             stream,
             blas,
             module,
+            functions: Mutex::new(HashMap::new()),
+            attention_scratch: Mutex::new(AttentionScratch::default()),
         };
         result.stream.synchronize()?;
         Ok(result)
@@ -1337,8 +1409,9 @@ impl CudaWorker {
     ) -> Result<(CudaSlice<f16>, CudaSlice<f16>)> {
         let n = count(product(&[batch, self.cfg.q_dim])?)?;
         ensure!(x.len() == n as usize * 2, "invalid gated query shape");
-        let mut q = self.stream.alloc_zeros(n as usize)?;
-        let mut gate = self.stream.alloc_zeros(n as usize)?;
+        // SAFETY: split_query_gate writes both complete n-element outputs.
+        let mut q = unsafe { self.stream.alloc(n as usize)? };
+        let mut gate = unsafe { self.stream.alloc(n as usize)? };
         let f = self.function("split_query_gate")?;
         let hd = count(self.cfg.head_dim)?;
         let width = count(self.cfg.q_dim)?;
@@ -1641,7 +1714,16 @@ impl CudaWorker {
     }
 
     fn function(&self, name: &str) -> Result<CudaFunction> {
-        Ok(self.module.load_function(name)?)
+        let mut functions = self
+            .functions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CUDA function cache lock poisoned"))?;
+        if let Some(function) = functions.get(name) {
+            return Ok(function.clone());
+        }
+        let function = self.module.load_function(name)?;
+        functions.insert(name.to_string(), function.clone());
+        Ok(function)
     }
 
     fn gather(&self, data: &CudaSlice<f16>, ids: &[u32], width: usize) -> Result<CudaSlice<f16>> {
@@ -1653,7 +1735,8 @@ impl CudaWorker {
         let n = count(ids.len() * width)?;
         let w = count(width)?;
         let ids = self.stream.clone_htod(ids)?;
-        let mut out = self.stream.alloc_zeros(n as usize)?;
+        // SAFETY: gather_rows assigns every output element after ID validation.
+        let mut out = unsafe { self.stream.alloc(n as usize)? };
         let f = self.function("gather_rows")?;
         // SAFETY: validated indices, exact output extent, one writer per element.
         unsafe {
@@ -1674,7 +1757,8 @@ impl CudaWorker {
             width > 0 && x.len() % width == 0 && w.len() == width,
             "invalid RMSNorm shape"
         );
-        let mut out = self.stream.alloc_zeros(x.len())?;
+        // SAFETY: rms_norm writes every element of every validated row.
+        let mut out = unsafe { self.stream.alloc(x.len())? };
         let dim = count(width)?;
         let f = self.function("rms_norm")?;
         // SAFETY: one block per row, fixed 256-thread shared reduction.
@@ -1872,7 +1956,8 @@ impl CudaWorker {
             }
             MatrixData::Sharded(_) => unreachable!(),
         };
-        let mut out = self.stream.alloc_zeros(batch * rows)?;
+        // SAFETY: GEMM beta=0 does not read C and covers [batch, rows].
+        let mut out = unsafe { self.stream.alloc(product(&[batch, rows])?)? };
         let cfg = GemmConfig {
             transa: sys::cublasOperation_t::CUBLAS_OP_T,
             transb: sys::cublasOperation_t::CUBLAS_OP_N,
@@ -1904,7 +1989,8 @@ impl CudaWorker {
         let nr = count(rows_per_head)?;
         let base = base_row as u64;
         let stride = head_stride as u64;
-        let mut out = self.stream.alloc_zeros(n as usize)?;
+        // SAFETY: dequant_q8_rows writes the complete bounded panel.
+        let mut out = unsafe { self.stream.alloc(n as usize)? };
         let f = self.function("dequant_q8_rows")?;
         // SAFETY: callers validate cache/matrix extents and construct row views.
         unsafe {
@@ -1946,7 +2032,8 @@ impl CudaWorker {
         } else {
             0
         };
-        let mut out = self.stream.alloc_zeros(n as usize)?;
+        // SAFETY: gemv_q8 has one writer for each of the n row/batch outputs.
+        let mut out = unsafe { self.stream.alloc(n as usize)? };
         let f = self.function("gemv_q8")?;
         let launch = LaunchConfig {
             grid_dim: (n.div_ceil(8), 1, 1),
@@ -1984,7 +2071,8 @@ impl CudaWorker {
         let n = count(product(&[rows, cols])?)?;
         let width = count(cols)?;
         let block_bytes = count(bytes)?;
-        let mut out = self.stream.alloc_zeros(n as usize)?;
+        // SAFETY: dequant_k_rows writes every element of the checked panel.
+        let mut out = unsafe { self.stream.alloc(n as usize)? };
         let f = self.function("dequant_k_rows")?;
         // SAFETY: the validated contiguous panel contains n elements.
         unsafe {
@@ -2026,7 +2114,8 @@ impl CudaWorker {
         let c = count(cols)?;
         let bb = count(bytes)?;
         let fp32 = u32::from(std::mem::size_of::<T>() == 4);
-        let mut out = self.stream.alloc_zeros(jobs as usize)?;
+        // SAFETY: the selected GEMV kernel writes every checked row/batch job.
+        let mut out = unsafe { self.stream.alloc(jobs as usize)? };
         let kernel = if batch == 1 {
             if ty == quant::GGML_TYPE_Q6_K {
                 "gemv_k6_single"
@@ -2414,18 +2503,80 @@ impl CudaWorker {
     ) -> Result<CudaSlice<f16>> {
         let c = &self.cfg;
         let hd = c.head_dim;
-        let mut out = self.stream.alloc_zeros(batch * c.q_dim)?;
+        ensure!(
+            batch > 0
+                && groups.iter().all(|group| !group.tokens.is_empty())
+                && groups.iter().map(|group| group.tokens.len()).sum::<usize>() == batch,
+            "invalid attention batch"
+        );
+        // SAFETY: finish_attention covers all query/head/dimension combinations.
+        let mut out = unsafe { self.stream.alloc(product(&[batch, c.q_dim])?)? };
+        let mut scratch = self
+            .attention_scratch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("attention workspace lock poisoned"))?;
         let mut begin = 0;
         for g in groups {
             let count_q = g.tokens.len();
             let len = g.start_pos + count_q;
             let group = c.n_heads / c.n_kv_heads;
             let rows = c.n_kv_heads * count_q;
-            let mut maxima = self
-                .stream
-                .clone_htod(&vec![f32::NEG_INFINITY; rows * group])?;
-            let mut sums = self.stream.alloc_zeros::<f32>(rows * group)?;
-            let mut acc = self.stream.alloc_zeros::<f32>(rows * group * hd)?;
+            let state_rows = count(product(&[rows, group])?)?;
+            let state_elements = count(product(&[rows, group, hd])?)?;
+            let tile = self.plan.attention_block_size.min(len);
+            let budget = self
+                .plan
+                .devices
+                .iter()
+                .find(|device| device.index == self.index)
+                .map_or(self.plan.workspace_gpu_bytes, |device| {
+                    device.workspace_bytes
+                });
+            ensure!(
+                scratch.planned_bytes(rows, tile, group, hd)? <= budget,
+                "retained attention workspace exceeds its memory plan"
+            );
+            AttentionScratch::grow(&mut scratch.maxima, &self.stream, state_rows as usize)?;
+            AttentionScratch::grow(&mut scratch.sums, &self.stream, state_rows as usize)?;
+            AttentionScratch::grow(&mut scratch.acc, &self.stream, state_elements as usize)?;
+            AttentionScratch::grow(&mut scratch.scores, &self.stream, product(&[rows, tile])?)?;
+            AttentionScratch::grow(&mut scratch.probs, &self.stream, product(&[rows, tile])?)?;
+            AttentionScratch::grow(&mut scratch.alpha, &self.stream, rows)?;
+            AttentionScratch::grow(&mut scratch.heads, &self.stream, product(&[rows, hd])?)?;
+            debug_assert!(scratch.bytes() <= budget);
+            let AttentionScratch {
+                maxima,
+                sums,
+                acc,
+                scores,
+                probs,
+                alpha,
+                heads,
+            } = &mut *scratch;
+            let (maxima, sums, acc) = (
+                maxima.as_mut().unwrap(),
+                sums.as_mut().unwrap(),
+                acc.as_mut().unwrap(),
+            );
+            let (scores, probs, alpha, heads_out) = (
+                scores.as_mut().unwrap(),
+                probs.as_mut().unwrap(),
+                alpha.as_mut().unwrap(),
+                heads.as_mut().unwrap(),
+            );
+            let init = self.function("init_attention")?;
+            // SAFETY: allocated state covers the active rows and accumulator.
+            // Reset on every group, including when reusing a larger old buffer.
+            unsafe {
+                self.stream
+                    .launch_builder(&init)
+                    .arg(&mut *maxima)
+                    .arg(&mut *sums)
+                    .arg(&mut *acc)
+                    .arg(&state_rows)
+                    .arg(&state_elements)
+                    .launch(grid(state_elements as usize)?)?;
+            }
             let query_count = count(count_q)?;
             let start = count(g.start_pos)?;
             for key_start in (0..len).step_by(self.plan.attention_block_size) {
@@ -2433,10 +2584,6 @@ impl CudaWorker {
                 let block = self.cache_block(layer, g.slot, key_start, block_len)?;
                 let keys = block.k.view();
                 let values = block.v.view();
-                let mut scores = self.stream.alloc_zeros::<f32>(rows * block_len)?;
-                let mut probs = self.stream.alloc_zeros::<f16>(rows * block_len)?;
-                let mut alpha = self.stream.alloc_zeros::<f32>(rows)?;
-                let mut heads_out = self.stream.alloc_zeros::<f32>(rows * hd)?;
                 for gh in 0..group {
                     let offset = begin * c.q_dim + gh * hd;
                     let span = (count_q - 1) * c.q_dim + (c.n_kv_heads - 1) * group * hd + hd;
@@ -2462,7 +2609,7 @@ impl CudaWorker {
                         },
                         &keys,
                         &queries,
-                        &mut scores,
+                        &mut *scores,
                     )?;
                     let f = self.function("online_softmax")?;
                     let stride = count(block_len)?;
@@ -2474,11 +2621,11 @@ impl CudaWorker {
                     unsafe {
                         self.stream
                             .launch_builder(&f)
-                            .arg(&mut scores)
-                            .arg(&mut probs)
+                            .arg(&mut *scores)
+                            .arg(&mut *probs)
                             .arg(&mut max_view)
                             .arg(&mut sum_view)
-                            .arg(&mut alpha)
+                            .arg(&mut *alpha)
                             .arg(&stride)
                             .arg(&start)
                             .arg(&query_count)
@@ -2505,8 +2652,8 @@ impl CudaWorker {
                             stride_c: (count_q * hd) as i64,
                         },
                         &values,
-                        &probs,
-                        &mut heads_out,
+                        &*probs,
+                        &mut *heads_out,
                     )?;
                     let f = self.function("merge_attention")?;
                     let mut acc_view = acc.slice_mut(gh * rows * hd..(gh + 1) * rows * hd);
@@ -2516,8 +2663,8 @@ impl CudaWorker {
                         self.stream
                             .launch_builder(&f)
                             .arg(&mut acc_view)
-                            .arg(&heads_out)
-                            .arg(&alpha)
+                            .arg(&*heads_out)
+                            .arg(&*alpha)
                             .arg(&dim)
                             .arg(&n)
                             .launch(grid(rows * hd)?)?;
@@ -2690,9 +2837,11 @@ impl CudaWorker {
                     selected.len(),
                 )?,
                 MatrixData::F16(data) => {
-                    let mut logits = self
-                        .stream
-                        .alloc_zeros::<f32>(selected.len() * c.vocab_size)?;
+                    // SAFETY: GEMM beta=0 writes every selected logit row.
+                    let mut logits = unsafe {
+                        self.stream
+                            .alloc::<f32>(product(&[selected.len(), c.vocab_size])?)?
+                    };
                     self.gemm_f32(
                         GemmConfig {
                             transa: sys::cublasOperation_t::CUBLAS_OP_T,
@@ -3256,7 +3405,7 @@ mod tests {
                     layer_end: (i + 1) * n / 3,
                     kv_on_gpu: vec![i != 1; (i + 1) * n / 3 - i * n / 3],
                     weights_bytes: 0,
-                    workspace_bytes: 0,
+                    workspace_bytes: plan.workspace_gpu_bytes,
                     persistent_bytes: 0,
                     required_bytes: 0,
                     budget_bytes: 2 << 30,
@@ -3481,6 +3630,8 @@ mod tests {
             slots,
             blas: BoundBlas::new(stream.clone()).unwrap(),
             module: ctx.load_module(Ptx::from_src(PTX)).unwrap(),
+            functions: Mutex::new(HashMap::new()),
+            attention_scratch: Mutex::new(AttentionScratch::default()),
             embedding: Some(Matrix {
                 data: MatrixData::F16(stream.alloc_zeros(cfg.hidden_size * 4).unwrap()),
                 rows: 4,
@@ -3509,6 +3660,92 @@ mod tests {
             cache: vec![cache],
             plan,
             stream,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn cuda_reused_attention_workspace_overwrites_poisoned_state() {
+        const CONTEXT: usize = 8192;
+        for (kind, host) in [
+            (KvType::F16, false),
+            (KvType::Q8, false),
+            (KvType::F16, true),
+            (KvType::Q8, true),
+        ] {
+            let mut gpu = tiny_gpu(CONTEXT, 2, 64, kind, host);
+            let positions = (0..2)
+                .flat_map(|slot| (0..CONTEXT).map(move |pos| (slot, pos)))
+                .collect::<Vec<_>>();
+            let keys = (0..positions.len() * 64)
+                .map(|i| f16::from_f32((i as f32 * 0.013).sin() * 0.2))
+                .collect::<Vec<_>>();
+            let values = (0..keys.len())
+                .map(|i| f16::from_f32((i as f32 * 0.017).cos()))
+                .collect::<Vec<_>>();
+            let offsets = positions
+                .iter()
+                .map(|&(slot, pos)| ((slot * CONTEXT + pos) * 64) as u64)
+                .collect::<Vec<_>>();
+            let keys = gpu.stream.clone_htod(&keys).unwrap();
+            let values = gpu.stream.clone_htod(&values).unwrap();
+            let offsets = gpu.stream.clone_htod(&offsets).unwrap();
+            gpu.write_cache(0, &keys, &values, &offsets, &positions)
+                .unwrap();
+            for (queries, start, slot) in [
+                (32, 0, 0),
+                (1, 8000, 1),
+                (8, 4090, 0),
+                (64, 4000, 1),
+                (1, 7, 0),
+            ] {
+                let tokens = vec![0; queries];
+                let groups = [ForwardGroup {
+                    slot,
+                    tokens: &tokens,
+                    start_pos: start,
+                }];
+                let q = (0..queries * gpu.cfg.q_dim)
+                    .map(|i| f16::from_f32((i as f32 * 0.019).sin()))
+                    .collect::<Vec<_>>();
+                let q = gpu.stream.clone_htod(&q).unwrap();
+                let expected = gpu.attention(&q, &groups, 0, queries).unwrap();
+                let expected = gpu.stream.clone_dtoh(&expected).unwrap();
+                let reserved = {
+                    let mut scratch = gpu.attention_scratch.lock().unwrap();
+                    let bytes = scratch.bytes();
+                    let AttentionScratch {
+                        scores,
+                        alpha,
+                        heads,
+                        maxima,
+                        sums,
+                        acc,
+                        probs,
+                    } = &mut *scratch;
+                    for buffer in [scores, alpha, heads, maxima, sums, acc]
+                        .into_iter()
+                        .filter_map(Option::as_mut)
+                    {
+                        gpu.stream
+                            .memcpy_htod(&vec![f32::NAN; buffer.len()], buffer)
+                            .unwrap();
+                    }
+                    let probs = probs.as_mut().unwrap();
+                    gpu.stream
+                        .memcpy_htod(&vec![f16::from_f32(f32::NAN); probs.len()], probs)
+                        .unwrap();
+                    bytes
+                };
+                let actual = gpu.attention(&q, &groups, 0, queries).unwrap();
+                let actual = gpu.stream.clone_dtoh(&actual).unwrap();
+                assert_eq!(
+                    expected, actual,
+                    "kind={kind:?}, host={host}, queries={queries}, start={start}"
+                );
+                assert!(actual.iter().all(|value| value.to_f32().is_finite()));
+                assert_eq!(gpu.attention_scratch.lock().unwrap().bytes(), reserved);
+            }
         }
     }
 

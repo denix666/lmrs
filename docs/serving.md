@@ -92,6 +92,7 @@ operation to finish.
 - accepted, rejected, completed, cancelled and failed request counters;
 - generated/cached tokens and repaired/malformed/unknown tool-call counts;
 - Linux process RSS, or `null` when unavailable;
+- `tokenizer_cache`: entry count, estimated retained bytes, byte budget, hits and misses;
 - bounded timing histograms in milliseconds.
 
 Timing keys include `json_parse`, `prompt_preprocessing`, `queue`, `cache_restore`, `prefill`,
@@ -109,6 +110,14 @@ estimated from these buckets; they are not exact per-request percentiles.
 means an empty histogram or a percentile in the overflow bucket.
 Counters reset on process restart. No prompt text, tool arguments or unbounded
 per-request labels are retained in diagnostics.
+
+The exact-piece BPE cache has 16 independently locked shards with a combined
+16 MiB estimated budget. Each shard evicts its oldest inserted entries when full;
+pieces larger than 4096 bytes bypass it. Hits share an immutable token array.
+The byte estimate includes both owned keys, token storage and conservative
+entry overhead; it is not an allocator/RSS measurement. Hit/miss counters cover
+cache-eligible lookups only. SentencePiece encoding does not use this cache.
+Eviction changes performance, never token IDs.
 
 `accepted_requests` counts successful admission reservations. `rejected_requests`
 includes both admission refusals and invalid requests rejected after admission,

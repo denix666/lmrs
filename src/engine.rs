@@ -165,6 +165,7 @@ struct GenState {
     phase: Phase,
     constraint: Option<OutputConstraint>,
     metrics_recorded: bool,
+    masked_logits: Vec<f32>,
 }
 
 impl GenState {
@@ -440,6 +441,7 @@ fn scheduler_loop(
                 completion_tokens: 0,
                 constraint: req.constraint,
                 metrics_recorded: false,
+                masked_logits: Vec::new(),
                 phase: Phase::Prefill {
                     tokens: req.prompt_tokens,
                     processed: cached_tokens,
@@ -750,11 +752,12 @@ fn sample_next(state: &mut GenState, logits: &[f32]) -> Result<u32> {
     );
     if let Some(constraint) = &mut state.constraint {
         let started = Instant::now();
-        let mut masked = logits.to_vec();
-        constraint.mask(&mut masked)?;
+        state.masked_logits.clear();
+        state.masked_logits.extend_from_slice(logits);
+        constraint.mask(&mut state.masked_logits)?;
         let token = state
             .sampler
-            .sample(&masked, &state.sampling, &state.generated);
+            .sample(&state.masked_logits, &state.sampling, &state.generated);
         constraint.consume(token)?;
         state
             .events
@@ -976,6 +979,7 @@ mod tests {
             generated: Vec::new(),
             constraint: None,
             metrics_recorded: false,
+            masked_logits: Vec::new(),
             completion_tokens: 8,
             phase: Phase::Decode {
                 pending: None,
