@@ -60,14 +60,38 @@ OpenAI-style `messages`, `tools`, `tool_calls` and `tool_call_id` fields.
 
 - Leading `system` and `developer` messages are combined into the model's system
   prompt. Qwen thinking tags are not injected into Mistral Instruct prompts.
-- User/assistant messages alternate; tool calls and their results form an
-  intermediate sequence. Tool-result IDs must match preceding calls.
+- Adjacent user messages are combined, in order, into one native user turn.
+  This includes a wrapped OpenCode tool-catalog update followed by a user request.
+  Their text is joined with a blank line; no assistant reply is fabricated.
+- A completed group of tool results may be followed by an assistant continuation
+  or a new user turn, including a wrapped instruction update. Every outstanding
+  call must have its matching result before that transition. Combining user
+  messages does not bypass pending-call or result-ID validation.
 - Mistral v0.3 uses nine-character IDs in its native prompt. Longer client IDs
   are mapped consistently inside the prompt, preserving result associations.
-- Ministral 3 uses its native tool-name/arguments markers. Complete JSON
-  arguments are parsed before a tool call is emitted, including in SSE mode.
-- Malformed, truncated or unrequested function calls remain content and are
-  counted as malformed instead of being emitted as executable tool calls.
+- Generated API IDs are nine alphanumeric characters from a process-seeded
+  sequence. IDs already present in the request history or current response are
+  reserved and skipped, including when a conversation continues after restart.
+  Legacy IDs reused in separate completed tool groups are remapped independently.
+  Duplicates within the same group, unmatched results and repeated results remain
+  errors.
+- Ministral 3 uses its native tool-name/arguments markers. Complete JSON objects
+  can be emitted while streaming. At natural EOS, a recognized nonempty name
+  with invalid argument JSON is also emitted as a structured call when tools are
+  enabled. Its argument string is preserved verbatim for client validation;
+  lmrs does not rewrite commands or execute tools.
+- Complete calls with an unknown function name remain structured `tool_calls`
+  when tools are enabled. The client can reject the name and return a tool error
+  to the model. Logs count these as `unknown_tool_calls`; names are not replaced
+  with guessed tools. An empty active tool set prevents structured Mistral calls.
+- Clients must reject invalid JSON or schema-incompatible values before tool
+  execution and return the error to the model. Rejected calls and matching error
+  results can be replayed; native invalid argument text is preserved in history.
+- Buffered arguments cut off by a token/context limit or a request stop string
+  remain text. Missing names and malformed v0.3 JSON envelopes also remain text.
+  Invalid JSON is counted as `malformed_tool_calls`, including when forwarded
+  for client feedback. Scalar/array arguments wait for EOS in the native format
+  and are left to the client's schema validator.
 - Mistral v0.2 rejects tool requests with HTTP 400; use v0.3 or Ministral 3.
 - Multimodal input is rejected by the text API.
 
@@ -90,7 +114,8 @@ tool-control token handling are model-specific.
 
 ## Validation
 
-CPU-only and CUDA builds passed 81 ordinary tests. Additional checks covered:
+The initial Mistral acceptance passed 81 ordinary tests in each CPU-only/CUDA
+build. Additional checks covered:
 
 - 81 tokenization cases against llama.cpp's GGUF SentencePiece tokenizer and
   Mistral's official Tekken `tokenizer.json`: multilingual text, combining marks,
@@ -111,9 +136,28 @@ CPU-only and CUDA builds passed 81 ordinary tests. Additional checks covered:
   results and streaming tool calls passed for both downloaded models at 32k.
 - A full fixed-model optimizer run with a synthetic Ministral GGUF completed
   22 probes, preserved the 32k floor, backed up the isolated configuration and
-  started a working API. Benchmark prompts used the Mistral text protocol.
+   started a working API. Benchmark prompts used the Mistral text protocol.
 - Deterministic YaRN/temperature checks at positions through 262143, plus
   fragmented tool JSON, tool-result association and malformed-call handling.
+
+The updated compatibility suites pass 106 ordinary tests in each build. HTTP
+regressions replay captured instruction updates and histories containing IDs
+reused by older servers, while rejecting ambiguous duplicates within one group.
+A trained-model CPU HTTP test continued across a real process restart with
+distinct nine-character IDs and accepted a legacy completed-ID reuse history.
+An isolated OpenCode test used a scripted GGUF fixture: its unknown tool call
+became a model-visible `tool.execution` error, and the next model request included
+that error. The loop completed on the fixture's acknowledgement. The same test
+verified that `tool_choice: "none"` prevents structured calls.
+
+A second scripted fixture emits a `shell` call with unescaped quotes in its
+arguments. HTTP and SSE preserve those bytes. OpenCode returns `tool.input-json`,
+records `executed: false` and supplies the original input excerpt in its error;
+the fixture acknowledges that error on the next request. OpenCode replays the
+rejected call with `{}` arguments and retains the raw input in error metadata.
+Separate token-limit, stop-string, disabled-tool and absent-tool cases emit no
+structured calls and never execute the shell canary. OpenCode retries the
+token-limit case twice, then reports `output-limit`, with no tool execution.
 
 Optional regression commands:
 
@@ -134,7 +178,7 @@ physical acceptance uses 3B and 7B. These checks do not establish filled-262k
 throughput or broad language/agent quality.
 
 Mistral 7B v0.3 produced prose instead of a tool call on one instruction-heavy
-weather request in both lmrs and the independent reference. A direct weather
+weather request in both lmrs and the`independent reference. A direct weather
 question and the official model-card tool example generated native tool calls.
 Protocol support does not guarantee that every prompt will trigger a tool.
 

@@ -43,7 +43,6 @@ impl StopGate {
         }
     }
 
-    #[cfg(test)]
     pub fn is_stopped(&self) -> bool {
         self.stopped
     }
@@ -121,6 +120,7 @@ pub struct OutputParser {
 pub struct ToolParseStats {
     pub repaired: usize,
     pub malformed: usize,
+    pub unknown: usize,
 }
 
 impl OutputParser {
@@ -170,12 +170,18 @@ impl OutputParser {
         parser
     }
 
+    pub fn reserve_tool_call_ids(&mut self, ids: &[String]) {
+        if let Some(parser) = &mut self.mistral {
+            parser.reserve_ids(ids);
+        }
+    }
+
     pub fn feed(&mut self, text: &str) -> Vec<Delta> {
         if self.finished {
             return Vec::new();
         }
         if let Some(parser) = &mut self.mistral {
-            return parser.feed(text, false);
+            return parser.feed(text);
         }
         self.buf.push_str(text);
         let mut out = Vec::new();
@@ -183,13 +189,19 @@ impl OutputParser {
         out
     }
 
+    #[cfg(test)]
     pub fn finish(&mut self) -> Vec<Delta> {
+        self.finish_with_eos(true)
+    }
+
+    /// Only natural EOS permits forwarding buffered native tool arguments.
+    pub fn finish_with_eos(&mut self, reached_eos: bool) -> Vec<Delta> {
         if self.finished {
             return Vec::new();
         }
         if let Some(parser) = &mut self.mistral {
             self.finished = true;
-            return parser.feed("", true);
+            return parser.finish(reached_eos);
         }
         let mut out = Vec::new();
         self.process(true, &mut out);
@@ -373,6 +385,9 @@ impl OutputParser {
         }
         match parsed {
             Some((name, arguments)) => {
+                if !self.tool_schemas.is_empty() && !self.tool_schemas.contains_key(&name) {
+                    self.tool_stats.unknown += 1;
+                }
                 let index = self.tool_index;
                 self.tool_index += 1;
                 let id = next_tool_call_id();
@@ -622,7 +637,7 @@ fn parse_xml_tool_call(raw: &str, schemas: &HashMap<String, Value>) -> Option<(S
     Some((name.into(), serde_json::to_string(&arguments).ok()?))
 }
 
-fn next_tool_call_id() -> String {
+fn next_tool_call_nonce() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     static SEED: AtomicU64 = AtomicU64::new(0);
     let mut seed = SEED.load(Ordering::Relaxed);
@@ -639,14 +654,43 @@ fn next_tool_call_id() -> String {
         seed = SEED.load(Ordering::Relaxed);
     }
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let x = seed.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    format!("call_{:016x}", x)
+    seed.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+fn next_tool_call_id() -> String {
+    format!("call_{:016x}", next_tool_call_nonce())
+}
+
+pub(crate) fn next_mistral_tool_call_id() -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut value = next_tool_call_nonce();
+    let mut id = [b'0'; 9];
+    for character in id.iter_mut().rev() {
+        *character = ALPHABET[(value % 62) as usize];
+        value /= 62;
+    }
+    String::from_utf8(id.to_vec()).expect("ASCII tool call id")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unknown_json_tool_calls_are_forwarded_and_counted() {
+        let mut parser = OutputParser::for_request(
+            false,
+            &[json!({"type":"function","function":{"name":"weather"}})],
+        );
+        let mut deltas =
+            parser.feed("<tool_call>{\"name\":\"missing_tool\",\"arguments\":{}}</tool_call>");
+        deltas.extend(parser.finish());
+        assert_eq!(parser.tool_calls(), 1);
+        assert_eq!(parser.tool_parse_stats().unknown, 1);
+        assert_eq!(parser.tool_parse_stats().malformed, 0);
+        assert!(matches!(&deltas[0], Delta::ToolCall { name, .. } if name == "missing_tool"));
+    }
 
     fn known_question() -> OutputParser {
         OutputParser::for_request(

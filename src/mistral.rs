@@ -1,14 +1,14 @@
 //! Text chat and tool protocols for Mistral 7B and Ministral 3 Instruct.
 use crate::{
-    chat::Message,
+    chat::{Message, MessageContent},
     gguf::Gguf,
     parser::{Delta, ToolParseStats},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,15 +57,38 @@ impl Format {
     }
 }
 
-fn arguments(value: &Value) -> Result<Value> {
-    let value = match value {
-        Value::String(s) if s.trim().is_empty() => json!({}),
-        Value::String(s) => serde_json::from_str(s).context("tool arguments are not valid JSON")?,
-        Value::Null => json!({}),
-        value => value.clone(),
-    };
-    ensure!(value.is_object(), "tool arguments must be a JSON object");
-    Ok(value)
+/// Rejected calls must remain replayable together with the client's error.
+/// The optional raw text preserves malformed native Tekken arguments verbatim.
+fn history_arguments(value: &Value) -> (Value, Option<&str>) {
+    match value {
+        Value::String(raw) => match serde_json::from_str(raw) {
+            Ok(value) => (value, None),
+            Err(_) => (Value::String(raw.clone()), Some(raw)),
+        },
+        Value::Null => (json!({}), None),
+        value => (value.clone(), None),
+    }
+}
+
+/// OpenAI histories can contain consecutive user items, including wrapped
+/// tool-catalog updates. Preserve their order within one native user turn.
+fn coalesce_user_messages(messages: &[Message]) -> Result<Vec<Cow<'_, Message>>> {
+    let mut normalized: Vec<Cow<'_, Message>> = Vec::with_capacity(messages.len());
+    for message in messages {
+        if message.role == "user" {
+            ensure!(
+                message.tool_calls.as_ref().is_none_or(Vec::is_empty),
+                "Mistral user messages cannot contain tool_calls"
+            );
+            if let Some(previous) = normalized.last_mut().filter(|m| m.role == "user") {
+                let content = format!("{}\n\n{}", previous.content_text(), message.content_text());
+                previous.to_mut().content = Some(MessageContent::Text(content));
+                continue;
+            }
+        }
+        normalized.push(Cow::Borrowed(message));
+    }
+    Ok(normalized)
 }
 
 /// BOS is supplied by the tokenizer, never duplicated in the rendered text.
@@ -80,7 +103,7 @@ pub fn render(format: Format, messages: &[Message], tools: Option<&[Value]>) -> 
         .map(Message::content_text)
         .collect::<Vec<_>>()
         .join("\n\n");
-    let messages = &messages[leading..];
+    let messages = coalesce_user_messages(&messages[leading..])?;
     let last_user = messages
         .iter()
         .rposition(|m| m.role == "user")
@@ -114,9 +137,18 @@ pub fn render(format: Format, messages: &[Message], tools: Option<&[Value]>) -> 
             ));
         }
     }
-    let mut expect_user = true;
-    let mut ids = HashMap::<String, String>::new();
-    let mut pending = HashSet::new();
+    #[derive(Clone, Copy)]
+    enum TurnState {
+        User,
+        Assistant,
+        ToolResults,
+        AfterTools,
+    }
+    let mut turn = TurnState::User;
+    // Correlate results within their pending group. Older servers could reuse
+    // public IDs after a restart; native prompt IDs remain unique across groups.
+    let mut pending = HashMap::<String, String>::new();
+    let mut call_sequence = 0usize;
     for (index, message) in messages.iter().enumerate() {
         let content = message.content_text();
         let calls = message
@@ -126,10 +158,12 @@ pub fn render(format: Format, messages: &[Message], tools: Option<&[Value]>) -> 
         match message.role.as_str() {
             "user" => {
                 ensure!(
-                    expect_user && calls.is_none() && pending.is_empty(),
+                    matches!(turn, TurnState::User | TurnState::AfterTools)
+                        && calls.is_none()
+                        && pending.is_empty(),
                     "Mistral conversation roles must alternate user/assistant, with matched tool calls/results"
                 );
-                expect_user = false;
+                turn = TurnState::Assistant;
                 if format == Format::ToolsJson && index == last_user {
                     if let Some(tools) = tools {
                         prompt.push_str(&format!(
@@ -160,7 +194,8 @@ pub fn render(format: Format, messages: &[Message], tools: Option<&[Value]>) -> 
             }
             "assistant" => {
                 ensure!(
-                    !expect_user && pending.is_empty(),
+                    matches!(turn, TurnState::Assistant | TurnState::AfterTools)
+                        && pending.is_empty(),
                     "assistant message has no preceding user or completed tool results"
                 );
                 if let Some(calls) = calls {
@@ -177,16 +212,19 @@ pub fn render(format: Format, messages: &[Message], tools: Option<&[Value]>) -> 
                             .id
                             .as_deref()
                             .context("tool call must have an id for matching its result")?;
-                        ensure!(!ids.contains_key(id), "duplicate tool call id {id:?}");
-                        let short_id = format!("{:09}", ids.len());
-                        ids.insert(id.into(), short_id.clone());
-                        pending.insert(id.to_string());
-                        let args = arguments(&call.function.arguments)?;
+                        ensure!(
+                            !pending.contains_key(id),
+                            "duplicate tool call id {id:?} in the same tool group"
+                        );
+                        let short_id = format!("{call_sequence:09}");
+                        call_sequence += 1;
+                        pending.insert(id.to_string(), short_id.clone());
+                        let (args, raw) = history_arguments(&call.function.arguments);
                         if format == Format::Tekken {
                             prompt.push_str(&format!(
                                 "[TOOL_CALLS]{}[ARGS]{}",
                                 call.function.name,
-                                serialize(&args)
+                                raw.map(str::to_string).unwrap_or_else(|| serialize(&args))
                             ));
                         } else {
                             serialized.push(
@@ -197,8 +235,9 @@ pub fn render(format: Format, messages: &[Message], tools: Option<&[Value]>) -> 
                     if format == Format::ToolsJson {
                         prompt.push_str(&format!("[TOOL_CALLS]{}", serialize(&json!(serialized))));
                     }
+                    turn = TurnState::ToolResults;
                 } else {
-                    expect_user = true;
+                    turn = TurnState::User;
                     prompt.push_str(&content);
                 }
                 prompt.push_str("</s>");
@@ -209,18 +248,26 @@ pub fn render(format: Format, messages: &[Message], tools: Option<&[Value]>) -> 
                     .as_deref()
                     .context("tool result requires tool_call_id")?;
                 ensure!(
-                    pending.remove(id),
+                    matches!(turn, TurnState::ToolResults),
                     "tool result has no pending call with id {id:?}"
                 );
+                let short_id = pending
+                    .remove(id)
+                    .with_context(|| format!("tool result has no pending call with id {id:?}"))?;
                 prompt.push_str("[TOOL_RESULTS]");
                 if format == Format::Tekken {
                     prompt.push_str(&content);
                 } else {
                     let content =
                         serde_json::from_str::<Value>(&content).unwrap_or(Value::String(content));
-                    prompt.push_str(&serialize(&json!({"content":content,"call_id":ids[id]})));
+                    prompt.push_str(&serialize(&json!({"content":content,"call_id":short_id})));
                 }
                 prompt.push_str("[/TOOL_RESULTS]");
+                if pending.is_empty() {
+                    // A complete tool group can be followed by an assistant
+                    // continuation or a user instruction/steering update.
+                    turn = TurnState::AfterTools;
+                }
             }
             role => anyhow::bail!(
                 "unsupported Mistral message role {role:?}; system/developer messages must precede the conversation"
@@ -240,6 +287,7 @@ const ARGS: &str = "[ARGS]";
 pub struct Parser {
     format: Format,
     names: HashSet<String>,
+    used_ids: HashSet<String>,
     pending: String,
     in_tool: bool,
     calls: usize,
@@ -260,6 +308,7 @@ impl Parser {
                         .map(str::to_string)
                 })
                 .collect(),
+            used_ids: HashSet::new(),
             pending: String::new(),
             in_tool: false,
             calls: 0,
@@ -269,12 +318,46 @@ impl Parser {
     pub fn calls(&self) -> usize {
         self.calls
     }
+    pub fn reserve_ids(&mut self, ids: &[String]) {
+        self.used_ids.extend(ids.iter().cloned());
+    }
+
+    fn next_id(&mut self, mut generate: impl FnMut() -> String) -> String {
+        loop {
+            let id = generate();
+            if self.used_ids.insert(id.clone()) {
+                return id;
+            }
+        }
+    }
     pub fn stats(&self) -> ToolParseStats {
         self.stats
     }
 
-    pub fn feed(&mut self, text: &str, finish: bool) -> Vec<Delta> {
+    fn emit_call(&mut self, name: &str, arguments: String, out: &mut Vec<Delta>) {
+        if !self.names.contains(name) {
+            self.stats.unknown += 1;
+        }
+        let id = self.next_id(crate::parser::next_mistral_tool_call_id);
+        out.push(Delta::ToolCall {
+            index: self.calls,
+            id,
+            name: name.into(),
+            arguments,
+        });
+        self.calls += 1;
+    }
+
+    pub fn feed(&mut self, text: &str) -> Vec<Delta> {
         self.pending.push_str(text);
+        self.process(false, false)
+    }
+
+    pub fn finish(&mut self, reached_eos: bool) -> Vec<Delta> {
+        self.process(true, reached_eos)
+    }
+
+    fn process(&mut self, finish: bool, reached_eos: bool) -> Vec<Delta> {
         let mut out = Vec::new();
         loop {
             if !self.in_tool {
@@ -313,11 +396,15 @@ impl Parser {
                 Some((None, 0))
             };
             let mut complete = None;
-            if let Some((name, start)) = parsed {
-                let mut stream =
-                    serde_json::Deserializer::from_str(&self.pending[start..]).into_iter::<Value>();
+            if let Some((name, start)) = &parsed {
+                let mut stream = serde_json::Deserializer::from_str(&self.pending[*start..])
+                    .into_iter::<Value>();
                 if let Some(Ok(value)) = stream.next() {
-                    complete = Some((name, value, start + stream.byte_offset()));
+                    // Defer native scalar/array arguments to finalization so a
+                    // prefix such as `1` of `123` cannot trigger an early call.
+                    if name.is_none() || value.is_object() {
+                        complete = Some((name.clone(), value, start + stream.byte_offset()));
+                    }
                 }
             }
             if let Some((name, value, end)) = complete {
@@ -325,24 +412,18 @@ impl Parser {
                     Some(name) => vec![json!({"name":name,"arguments":value})],
                     None => value.as_array().cloned().unwrap_or_default(),
                 };
-                let valid = !values.is_empty()
+                let valid = !self.names.is_empty()
+                    && !values.is_empty()
                     && values.iter().all(|call| {
                         call.get("name")
                             .and_then(Value::as_str)
-                            .is_some_and(|n| self.names.contains(n))
-                            && call.get("arguments").is_some_and(Value::is_object)
+                            .is_some_and(|n| !n.trim().is_empty())
+                            && call.get("arguments").is_some()
                     });
                 if valid {
-                    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
                     for call in values {
-                        let id = format!("{:09x}", SEQUENCE.fetch_add(1, Ordering::Relaxed));
-                        out.push(Delta::ToolCall {
-                            index: self.calls,
-                            id,
-                            name: call["name"].as_str().unwrap().into(),
-                            arguments: call["arguments"].to_string(),
-                        });
-                        self.calls += 1;
+                        let name = call["name"].as_str().unwrap();
+                        self.emit_call(name, call["arguments"].to_string(), &mut out);
                     }
                 } else {
                     self.stats.malformed += 1;
@@ -353,11 +434,27 @@ impl Parser {
                 continue;
             }
             if finish {
-                self.stats.malformed += 1;
-                out.push(Delta::Content(format!(
-                    "{TOOL}{}",
-                    std::mem::take(&mut self.pending)
-                )));
+                let native_header = parsed
+                    .and_then(|(name, start)| name.map(|name| (name, start)))
+                    .filter(|(name, _)| !name.trim().is_empty());
+                if let Some((name, start)) =
+                    native_header.filter(|_| reached_eos && !self.names.is_empty())
+                {
+                    let raw_arguments = self.pending[start..].to_string();
+                    if serde_json::from_str::<Value>(&raw_arguments).is_err() {
+                        self.stats.malformed += 1;
+                    }
+                    // Arguments are opaque here. The client validates them and
+                    // can return a model-visible error without running the tool.
+                    self.emit_call(&name, raw_arguments, &mut out);
+                    self.pending.clear();
+                } else {
+                    self.stats.malformed += 1;
+                    out.push(Delta::Content(format!(
+                        "{TOOL}{}",
+                        std::mem::take(&mut self.pending)
+                    )));
+                }
                 self.in_tool = false;
             }
             break;
@@ -415,7 +512,7 @@ mod tests {
         for value in [
             json!([]),
             json!([{"role":"system","content":"Only system"}]),
-            json!([{"role":"user","content":"Hi"},{"role":"user","content":"Again"}]),
+            json!([{"role":"user","content":"Hi","tool_calls":[{"id":"bad","function":{"name":"weather","arguments":{}}}]}]),
             json!([{"role":"user","content":"Hi"},{"role":"tool","tool_call_id":"unknown","content":"Bad"}]),
             json!([{"role":"user","content":"Hi"},{"role":"system","content":"Late"}]),
         ] {
@@ -426,7 +523,234 @@ mod tests {
     }
 
     #[test]
-    fn mistral_streaming_tools_handle_fragmentation_and_never_emit_partial_calls() {
+    fn tool_catalog_update_and_user_request_share_one_native_turn() {
+        let update = "<system-update>The Code Mode tool catalog has changed. New tools: atlassian-jira.</system-update>";
+        let question = "List my open Jira issues.";
+        let history = messages(json!([
+            {"role":"system","content":"Initial policy."},
+            {"role":"user","content":"Hello"},
+            {"role":"assistant","content":"Hi"},
+            {"role":"user","content":[{"type":"text","text":update}]},
+            {"role":"user","content":question}
+        ]));
+        for format in [Format::Legacy, Format::ToolsJson, Format::Tekken] {
+            let prompt = render(format, &history, None).unwrap();
+            assert!(prompt.contains(&format!("{update}\n\n{question}")));
+            assert_eq!(prompt.matches("[INST]").count(), 2);
+            assert_eq!(prompt.matches("[/INST]").count(), 2);
+            assert_eq!(prompt.matches("</s>").count(), 1);
+            if format == Format::Tekken {
+                assert!(prompt.starts_with("[SYSTEM_PROMPT]Initial policy.[/SYSTEM_PROMPT]"));
+                assert_eq!(prompt.matches("[SYSTEM_PROMPT]").count(), 1);
+            }
+        }
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[3].content_text(), update);
+        assert_eq!(history[4].content_text(), question);
+    }
+
+    #[test]
+    fn consecutive_user_text_and_parts_preserve_order_and_whitespace() {
+        let history = messages(json!([
+            {"role":"user","content":"First "},
+            {"role":"user","content":[{"type":"text","text":"second"},{"type":"text","text":" part"}]},
+            {"role":"user","content":" third"}
+        ]));
+        for format in [Format::ToolsJson, Format::Tekken] {
+            assert_eq!(
+                render(format, &history, None).unwrap(),
+                "[INST]First \n\nsecond part\n\n third[/INST]"
+            );
+        }
+        assert_eq!(
+            render(Format::Legacy, &history, None).unwrap(),
+            "[INST] First \n\nsecond part\n\n third [/INST]"
+        );
+    }
+
+    #[test]
+    fn user_coalescing_retains_completed_and_pending_tool_associations() {
+        let history = messages(json!([
+            {"role":"user","content":"Weather?"},
+            {"role":"assistant","tool_calls":[{"id":"external-long-id","function":{"name":"weather","arguments":{"city":"Vilnius"}}}]},
+            {"role":"tool","tool_call_id":"external-long-id","content":"Sunny"},
+            {"role":"assistant","content":"Sunny."},
+            {"role":"user","content":"<system-update>New tools.</system-update>"},
+            {"role":"user","content":"Next task."}
+        ]));
+        for format in [Format::ToolsJson, Format::Tekken] {
+            let prompt = render(format, &history, Some(&tools())).unwrap();
+            assert!(prompt.contains("[TOOL_RESULTS]"));
+            assert!(prompt.contains("<system-update>New tools.</system-update>\n\nNext task."));
+            let pending: Vec<_> = history[..2].iter().chain(&history[4..]).cloned().collect();
+            assert!(render(format, &pending, Some(&tools())).is_err());
+            let mut wrong_id = history.clone();
+            wrong_id[2].tool_call_id = Some("unknown-call".into());
+            assert!(render(format, &wrong_id, Some(&tools())).is_err());
+            let mut wrong_role = history.clone();
+            wrong_role[5].tool_calls = history[1].tool_calls.clone();
+            assert!(render(format, &wrong_role, Some(&tools())).is_err());
+        }
+    }
+
+    #[test]
+    fn instruction_update_after_completed_tool_can_continue_the_agent_turn() {
+        let update =
+            "<system-update>The Context7 server instructions have changed.</system-update>";
+        let history = messages(json!([
+            {"role":"user","content":"Create a Snake game."},
+            {"role":"assistant","tool_calls":[{"id":"todo-1","function":{"name":"todowrite","arguments":{"todos":[{"content":"Create the project","status":"pending"}]}}}]},
+            {"role":"tool","tool_call_id":"todo-1","content":"Todos updated: 0/1 completed"},
+            {"role":"user","content":update}
+        ]));
+        for format in [Format::ToolsJson, Format::Tekken] {
+            let prompt = render(format, &history, None).unwrap();
+            assert!(prompt.contains(&format!("[/TOOL_RESULTS][INST]{update}[/INST]")));
+            assert_eq!(prompt.matches("</s>").count(), 1);
+            assert_eq!(prompt.matches("[INST]").count(), 2);
+        }
+    }
+
+    #[test]
+    fn completed_tools_allow_chained_calls_or_user_steering() {
+        let first = messages(json!([
+            {"role":"user","content":"Compare the weather."},
+            {"role":"assistant","tool_calls":[{"id":"call-1","function":{"name":"weather","arguments":{"city":"Vilnius"}}}]},
+            {"role":"tool","tool_call_id":"call-1","content":"Sunny"}
+        ]));
+        let next = messages(json!([
+            {"role":"assistant","tool_calls":[{"id":"call-2","function":{"name":"weather","arguments":{"city":"Kaunas"}}}]},
+            {"role":"tool","tool_call_id":"call-2","content":"Cloudy"}
+        ]));
+        for format in [Format::ToolsJson, Format::Tekken] {
+            let mut continuation = first.clone();
+            continuation.extend(next.clone());
+            assert!(render(format, &continuation, Some(&tools())).is_ok());
+            let mut steered = first.clone();
+            steered.extend(messages(json!([
+                {"role":"user","content":"<system-update>Updated instructions.</system-update>"},
+                {"role":"user","content":"Also check Kaunas."}
+            ])));
+            steered.extend(next.clone());
+            let prompt = render(format, &steered, Some(&tools())).unwrap();
+            assert_eq!(prompt.matches("[TOOL_RESULTS]").count(), 2);
+            assert!(prompt.contains(
+                "<system-update>Updated instructions.</system-update>\n\nAlso check Kaunas."
+            ));
+        }
+    }
+
+    #[test]
+    fn all_parallel_tool_results_are_required_before_a_user_update() {
+        let start = messages(json!([
+            {"role":"user","content":"Check two cities."},
+            {"role":"assistant","tool_calls":[
+                {"id":"city-1","function":{"name":"weather","arguments":{"city":"Vilnius"}}},
+                {"id":"city-2","function":{"name":"weather","arguments":{"city":"Kaunas"}}}
+            ]},
+            {"role":"tool","tool_call_id":"city-2","content":"Cloudy"}
+        ]));
+        let update =
+            messages(json!([{ "role":"user", "content":"Continue with updated instructions." }]));
+        for format in [Format::ToolsJson, Format::Tekken] {
+            let mut incomplete = start.clone();
+            incomplete.extend(update.clone());
+            assert!(render(format, &incomplete, Some(&tools())).is_err());
+            let mut complete = start.clone();
+            complete.extend(messages(
+                json!([{ "role":"tool", "tool_call_id":"city-1", "content":"Sunny" }]),
+            ));
+            complete.extend(update.clone());
+            assert!(render(format, &complete, Some(&tools())).is_ok());
+            let mut duplicate = start.clone();
+            duplicate.push(start[2].clone());
+            duplicate.extend(update.clone());
+            assert!(render(format, &duplicate, Some(&tools())).is_err());
+        }
+    }
+
+    #[test]
+    fn completed_call_ids_can_be_reused_after_a_server_restart() {
+        let history = messages(json!([
+            {"role":"user","content":"Weather?"},
+            {"role":"assistant","tool_calls":[{"id":"000000001","function":{"name":"weather","arguments":{"city":"Vilnius"}}}]},
+            {"role":"tool","tool_call_id":"000000001","content":"Sunny"},
+            {"role":"assistant","content":"Sunny."},
+            {"role":"user","content":"List my open issues."},
+            {"role":"assistant","tool_calls":[{"id":"000000001","function":{"name":"skill","arguments":{"id":"atlassian-jira"}}}]},
+            {"role":"tool","tool_call_id":"000000001","content":"Unknown skill: atlassian-jira"}
+        ]));
+        let json_prompt = render(Format::ToolsJson, &history, None).unwrap();
+        assert!(json_prompt.contains("\"id\": \"000000000\""));
+        assert!(json_prompt.contains("\"call_id\": \"000000000\""));
+        assert!(json_prompt.contains("\"id\": \"000000001\""));
+        assert!(json_prompt.contains("\"call_id\": \"000000001\""));
+        assert!(json_prompt.contains("Unknown skill: atlassian-jira"));
+        let tekken = render(Format::Tekken, &history, None).unwrap();
+        assert!(tekken.contains("[TOOL_RESULTS]Sunny[/TOOL_RESULTS]"));
+        assert!(tekken.contains("[TOOL_RESULTS]Unknown skill: atlassian-jira[/TOOL_RESULTS]"));
+    }
+
+    #[test]
+    fn duplicate_ids_inside_one_pending_group_remain_invalid() {
+        let repeated = messages(json!([
+            {"role":"user","content":"Check two cities."},
+            {"role":"assistant","tool_calls":[
+                {"id":"same","function":{"name":"weather","arguments":{"city":"Vilnius"}}},
+                {"id":"same","function":{"name":"weather","arguments":{"city":"Kaunas"}}}
+            ]},
+            {"role":"tool","tool_call_id":"same","content":"Sunny"}
+        ]));
+        for format in [Format::ToolsJson, Format::Tekken] {
+            assert!(
+                render(format, &repeated, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("same tool group")
+            );
+        }
+    }
+
+    #[test]
+    fn compact_ids_skip_history_and_current_response_collisions() {
+        let mut parser = Parser::new(Format::Tekken, &tools());
+        parser.reserve_ids(&["000000001".into(), "000000002".into()]);
+        let mut candidates = ["000000001", "000000002", "Ab12Cd34E"].into_iter();
+        assert_eq!(
+            parser.next_id(|| candidates.next().unwrap().into()),
+            "Ab12Cd34E"
+        );
+        let mut candidates = ["Ab12Cd34E", "Fg56Hi78J"].into_iter();
+        assert_eq!(
+            parser.next_id(|| candidates.next().unwrap().into()),
+            "Fg56Hi78J"
+        );
+    }
+
+    #[test]
+    fn new_response_parsers_emit_distinct_alphanumeric_ids() {
+        let mut previous = Vec::new();
+        for _ in 0..16 {
+            let mut parser = crate::parser::OutputParser::for_mistral(Format::Tekken, &tools());
+            parser.reserve_tool_call_ids(&previous);
+            let mut output = parser.feed("[TOOL_CALLS]weather[ARGS]{\"city\":\"Vilnius\"}");
+            output.extend(parser.finish());
+            let id = output
+                .into_iter()
+                .find_map(|delta| match delta {
+                    Delta::ToolCall { id, .. } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(id.len(), 9);
+            assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
+            assert!(!previous.contains(&id));
+            previous.push(id);
+        }
+    }
+
+    #[test]
+    fn mistral_streaming_tools_handle_fragmentation_and_token_limits() {
         for (format, text) in [
             (
                 Format::ToolsJson,
@@ -479,15 +803,181 @@ mod tests {
         }
         for text in [
             "[TOOL_CALLS]weather[ARGS]{\"city\":",
-            "[TOOL_CALLS]unknown[ARGS]{}",
+            "[TOOL_CALLS][ARGS]{}",
+            "[TOOL_CALLS]weather[ARGS][]",
         ] {
             let mut parser = crate::parser::OutputParser::for_mistral(Format::Tekken, &tools());
             let mut deltas = parser.feed(text);
-            deltas.extend(parser.finish());
+            deltas.extend(parser.finish_with_eos(false));
             assert_eq!(parser.tool_calls(), 0);
             assert_eq!(parser.tool_parse_stats().malformed, 1);
             assert!(deltas.iter().all(|d| matches!(d, Delta::Content(_))));
         }
+    }
+
+    #[test]
+    fn malformed_native_arguments_are_preserved_for_client_validation() {
+        let available = [json!({"type":"function","function":{"name":"shell"}})];
+        let raw = r#"{"command":"printf "quoted""}"#;
+        let text = format!("[TOOL_CALLS]shell[ARGS]{raw}");
+        let mut parser = crate::parser::OutputParser::for_mistral(Format::Tekken, &available);
+        let mut deltas = Vec::new();
+        for ch in text.chars() {
+            deltas.extend(parser.feed(&ch.to_string()));
+        }
+        assert!(deltas.is_empty());
+        deltas.extend(parser.finish_with_eos(true));
+        assert_eq!(parser.tool_calls(), 1);
+        assert_eq!(parser.tool_parse_stats().malformed, 1);
+        assert_eq!(parser.tool_parse_stats().unknown, 0);
+        let Delta::ToolCall {
+            name, arguments, ..
+        } = &deltas[0]
+        else {
+            panic!("expected structured error feedback")
+        };
+        assert_eq!(name, "shell");
+        assert_eq!(arguments, raw);
+        assert!(serde_json::from_str::<Value>(arguments).is_err());
+        assert!(parser.finish().is_empty());
+    }
+
+    #[test]
+    fn malformed_argument_feedback_requires_tools_and_natural_eos() {
+        let available = [json!({"type":"function","function":{"name":"shell"}})];
+        for (tools, reached_eos) in [(&available[..], false), (&[][..], true)] {
+            let mut parser = crate::parser::OutputParser::for_mistral(Format::Tekken, tools);
+            let mut deltas = parser.feed("[TOOL_CALLS]shell[ARGS]{\"command\":");
+            deltas.extend(parser.finish_with_eos(reached_eos));
+            assert_eq!(parser.tool_calls(), 0);
+            assert!(deltas.iter().all(|d| matches!(d, Delta::Content(_))));
+        }
+    }
+
+    #[test]
+    fn native_scalar_argument_prefixes_wait_for_generation_end() {
+        let available = [json!({"type":"function","function":{"name":"shell"}})];
+        let mut parser = crate::parser::OutputParser::for_mistral(Format::Tekken, &available);
+        assert!(parser.feed("[TOOL_CALLS]shell[ARGS]1").is_empty());
+        assert!(parser.feed("23").is_empty());
+        let deltas = parser.finish();
+        let Delta::ToolCall { arguments, .. } = &deltas[0] else {
+            panic!("expected opaque arguments")
+        };
+        assert_eq!(arguments, "123");
+        assert_eq!(parser.tool_parse_stats().malformed, 0);
+    }
+
+    #[test]
+    fn non_object_arguments_reach_the_client_schema_validator() {
+        for value in [
+            json!([]),
+            json!(123),
+            json!("text"),
+            json!(null),
+            json!(true),
+        ] {
+            for (format, text) in [
+                (Format::Tekken, format!("[TOOL_CALLS]weather[ARGS]{value}")),
+                (
+                    Format::ToolsJson,
+                    format!(
+                        "[TOOL_CALLS]{}",
+                        json!([{"name":"weather","arguments":value}])
+                    ),
+                ),
+            ] {
+                let mut parser = crate::parser::OutputParser::for_mistral(format, &tools());
+                let mut deltas = parser.feed(&text);
+                deltas.extend(parser.finish());
+                assert_eq!(parser.tool_calls(), 1);
+                assert_eq!(parser.tool_parse_stats().malformed, 0);
+                let Delta::ToolCall { arguments, .. } = &deltas[0] else {
+                    panic!("expected structured arguments for schema validation")
+                };
+                assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), value);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_arguments_and_error_results_remain_replayable() {
+        for raw in [r#"{"command":"printf "quoted""}"#, "", "[]", "123"] {
+            let history = messages(json!([
+                {"role":"user","content":"Run the probe."},
+                {"role":"assistant","tool_calls":[{"id":"rejected-1","function":{"name":"shell","arguments":raw}}]},
+                {"role":"tool","tool_call_id":"rejected-1","content":"Invalid tool arguments"}
+            ]));
+            let prompt = render(Format::Tekken, &history, None).unwrap();
+            assert!(prompt.contains(&format!("[ARGS]{raw}</s>")));
+            assert!(prompt.ends_with("[TOOL_RESULTS]Invalid tool arguments[/TOOL_RESULTS]"));
+            assert!(render(Format::ToolsJson, &history, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn unknown_tools_remain_structured_for_client_error_feedback() {
+        for (format, text) in [
+            (
+                Format::Tekken,
+                "[TOOL_CALLS]atlassian-jira[ARGS]{\"query\":\"example\"}",
+            ),
+            (
+                Format::ToolsJson,
+                "[TOOL_CALLS][{\"name\":\"atlassian-jira\",\"arguments\":{\"query\":\"example\"}}]",
+            ),
+        ] {
+            let mut parser = crate::parser::OutputParser::for_mistral(format, &tools());
+            let mut deltas = Vec::new();
+            for character in text.chars() {
+                deltas.extend(parser.feed(&character.to_string()));
+            }
+            deltas.extend(parser.finish());
+            assert_eq!(parser.tool_calls(), 1);
+            assert_eq!(parser.tool_parse_stats().unknown, 1);
+            assert_eq!(parser.tool_parse_stats().malformed, 0);
+            assert_eq!(deltas.len(), 1);
+            let Delta::ToolCall {
+                name, arguments, ..
+            } = &deltas[0]
+            else {
+                panic!("expected a structured call")
+            };
+            assert_eq!(name, "atlassian-jira");
+            assert_eq!(
+                serde_json::from_str::<Value>(arguments).unwrap(),
+                json!({"query":"example"})
+            );
+        }
+    }
+
+    #[test]
+    fn empty_tool_registry_does_not_enable_generated_calls() {
+        for (format, text) in [
+            (Format::Tekken, "[TOOL_CALLS]weather[ARGS]{}"),
+            (
+                Format::ToolsJson,
+                "[TOOL_CALLS][{\"name\":\"weather\",\"arguments\":{}}]",
+            ),
+        ] {
+            let mut parser = crate::parser::OutputParser::for_mistral(format, &[]);
+            let mut deltas = parser.feed(text);
+            deltas.extend(parser.finish());
+            assert_eq!(parser.tool_calls(), 0);
+            assert_eq!(parser.tool_parse_stats().unknown, 0);
+            assert!(deltas.iter().all(|d| matches!(d, Delta::Content(_))));
+        }
+    }
+
+    #[test]
+    fn mixed_known_and_unknown_calls_are_forwarded_individually() {
+        let mut parser = crate::parser::OutputParser::for_mistral(Format::ToolsJson, &tools());
+        let mut deltas = parser.feed("[TOOL_CALLS][{\"name\":\"weather\",\"arguments\":{\"city\":\"Vilnius\"}},{\"name\":\"missing_tool\",\"arguments\":{}}]");
+        deltas.extend(parser.finish());
+        assert_eq!(parser.tool_calls(), 2);
+        assert_eq!(parser.tool_parse_stats().unknown, 1);
+        assert_eq!(parser.tool_parse_stats().malformed, 0);
+        assert!(deltas.iter().all(|d| matches!(d, Delta::ToolCall { .. })));
     }
 
     #[test]
@@ -585,6 +1075,19 @@ mod tests {
             let path = crate::test_fixture::mistral_model(format, false);
             std::fs::copy(path, root.join(format!("{name}.gguf"))).unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "writes a scripted GGUF for the isolated client-feedback acceptance test"]
+    fn export_unknown_tool_feedback_fixture() {
+        let name = std::env::var("LMRS_TOOL_FEEDBACK_NAME")
+            .unwrap_or_else(|_| "lmrs_missing_tool_probe".into());
+        let arguments = std::env::var("LMRS_TOOL_FEEDBACK_ARGUMENTS")
+            .unwrap_or_else(|_| "{\"query\":\"example\"}".into());
+        let acknowledgement = std::env::var("LMRS_TOOL_FEEDBACK_REPLY")
+            .unwrap_or_else(|_| "RECOVERED_UNKNOWN_TOOL".into());
+        let path = crate::test_fixture::tool_feedback_model(&name, &arguments, &acknowledgement);
+        std::fs::copy(path, std::env::var("LMRS_TOOL_FEEDBACK_FIXTURE").unwrap()).unwrap();
     }
 
     #[test]

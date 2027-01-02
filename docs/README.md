@@ -8,6 +8,7 @@
 | --- | --- |
 | [Getting started](getting-started.md) | Requirements, builds, first launch, model selection and upgrading from 0.1.x. |
 | [Automatic setup](optimize.md) | Measured hardware tuning, context ≥32k and timestamped configuration backups. |
+| [Temperature](temperature.md) | Server-side sampling defaults and measured agent-temperature calibration. |
 | [CLI reference](cli.md) | Commands and server options. |
 | [Model catalog](models.md) | All model choices, memory-fit statuses and Qwen3.5-9B artifact details. |
 | [Mistral models](mistral.md) | Mistral 7B / Ministral 3 support, tokenization, chat/tools and validation. |

@@ -7,7 +7,7 @@
 | Command | Description |
 | --- | --- |
 | `lmrs [server options]` | Start with saved settings, or run first-time hardware/model selection. |
-| `lmrs --optimize [--ctx-size N] [--host HOST] [--port PORT]` | Benchmark fresh hardware profiles with context ≥32k, propose a configuration, back up the old file and start after confirmation. |
+| `lmrs --optimize [--model <id-or-path>] [--ctx-size N] [--host HOST] [--port PORT]` | Benchmark fresh hardware profiles with context ≥32k, calibrate default temperature, back up the old file and start after confirmation. |
 | `lmrs detect [--ctx-size N] [--slots N]` | Detect CPU/RAM/GPU, measure memory bandwidth, show recommended models. |
 | `lmrs models [--ctx-size N] [--slots N]` | List catalog models with parameter count, quantization, disk/RAM requirements, estimated decode speed, download status, catalog context, license and description. |
 | `lmrs pull <model-id>` | Download a catalog model into the models directory. |
@@ -24,10 +24,15 @@ bandwidth-bound decode throughput.
 
 Server options: `--model <id-or-path>`, `--host`, `--port`, `--ctx-size`,
 `--slots`, `--threads`, `--backend auto|cpu|cuda`, `--gpu-device`, `--gpu-devices`,
-`--gpu-split auto|layer|tensor|expert`, `--gpu-layers all|auto|N`, `--thinking`, and `--no-thinking`.
+`--gpu-split auto|layer|tensor|expert`, `--gpu-layers all|auto|N`, `--temperature <0..2>`,
+`--thinking`, and `--no-thinking`.
 Use `--select-model` with the default command or `serve` to choose another model
 interactively. `--thinking` and `--no-thinking` are mutually exclusive; omitting
 both preserves the saved thinking setting.
+
+`--temperature` saves the API default after successful startup. Explicit API
+temperatures override it per request. It conflicts with `--optimize`, which
+performs [measured temperature calibration](temperature.md).
 
 Put subcommand options after the subcommand, for example `lmrs serve --port 9090`.
 

@@ -545,15 +545,35 @@ fn measure(cfg: &Config, path: &Path, prompt_tokens: usize) -> Result<Measuremen
         model_path: path.into(),
         prompt_tokens,
     };
+    let measured: Measurement = run_worker("optimize-probe", &request, TRIAL_TIMEOUT)?;
+    ensure!(
+        measured.memory.context == cfg.ctx_size
+            && measured.memory.slots == cfg.slots
+            && measured.memory.context >= MIN_CONTEXT
+            && measured.decode_steps > 0
+            && measured.prefill_tps.is_finite()
+            && measured.prefill_tps > 0.0
+            && measured.decode_tps.is_finite()
+            && measured.decode_tps > 0.0,
+        "benchmark did not produce a valid complete measurement"
+    );
+    Ok(measured)
+}
+
+pub(crate) fn run_worker<T: serde::de::DeserializeOwned>(
+    command: &str,
+    request: &impl Serialize,
+    timeout: Duration,
+) -> Result<T> {
     let mut child = Command::new(std::env::current_exe()?)
-        .arg("optimize-probe")
+        .arg(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_remove("LMRS_PROFILE")
         .env_remove("LMRS_TRACE_TOKENS")
         .spawn()
-        .context("start optimization benchmark worker")?;
+        .context("start isolated optimization worker")?;
     let stdout = child.stdout.take().context("missing benchmark output")?;
     let stderr = child
         .stderr
@@ -577,12 +597,12 @@ fn measure(cfg: &Config, path: &Path, prompt_tokens: usize) -> Result<Measuremen
     let err = std::thread::spawn(move || drain(stderr));
     let input_result = (|| -> Result<()> {
         let mut input = child.stdin.take().context("missing benchmark input")?;
-        input.write_all(&serde_json::to_vec(&request)?)?;
+        input.write_all(&serde_json::to_vec(request)?)?;
         Ok(())
     })();
     let started = Instant::now();
     let status = loop {
-        if input_result.is_err() || started.elapsed() >= TRIAL_TIMEOUT {
+        if input_result.is_err() || started.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -606,26 +626,18 @@ fn measure(cfg: &Config, path: &Path, prompt_tokens: usize) -> Result<Measuremen
         .join()
         .map_err(|_| anyhow::anyhow!("benchmark diagnostic reader failed"))??;
     input_result?;
-    let status = status.context("benchmark exceeded the 120-second trial limit")?;
+    let status = status.with_context(|| {
+        format!(
+            "{command} exceeded its {}-second trial limit",
+            timeout.as_secs()
+        )
+    })?;
     ensure!(
         status.success(),
-        "benchmark failed: {}",
+        "{command} failed: {}",
         String::from_utf8_lossy(&diagnostics)
     );
-    let measured: Measurement =
-        serde_json::from_slice(&output).context("invalid benchmark result")?;
-    ensure!(
-        measured.memory.context == cfg.ctx_size
-            && measured.memory.slots == cfg.slots
-            && measured.memory.context >= MIN_CONTEXT
-            && measured.decode_steps > 0
-            && measured.prefill_tps.is_finite()
-            && measured.prefill_tps > 0.0
-            && measured.decode_tps.is_finite()
-            && measured.decode_tps > 0.0,
-        "benchmark did not produce a valid complete measurement"
-    );
-    Ok(measured)
+    serde_json::from_slice(&output).context("invalid optimization worker result")
 }
 
 pub fn probe() -> Result<()> {
@@ -1085,7 +1097,12 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
         }
     }
     let i = best_verified_index(&evaluations).context("no verified optimized profile")?;
-    let selected = &evaluations[i];
+    let mut selected = evaluations[i].clone();
+    let temperature_calibration = crate::calibration::run(
+        &selected.config,
+        candidate_path(&candidates, &selected.config)?,
+    )?;
+    selected.config.temperature = temperature_calibration.selected_temperature;
     let (prefill, decode) = selected.rates();
     let plan = &selected.measurements.last().unwrap().memory;
     eprintln!(
@@ -1093,6 +1110,23 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
         selected.config.model.as_deref().unwrap()
     );
     eprintln!("  {}", profile_label(&selected.config));
+    let calibrated = temperature_calibration.selected();
+    eprintln!(
+        "  Default temperature: {}; control checks: {}/{} passed.",
+        selected.config.temperature,
+        calibrated.passed(),
+        calibrated.samples.len()
+    );
+    if calibrated.passed() < calibrated.samples.len() {
+        eprintln!(
+            "  Some control checks failed. This is the best measured candidate, not a fully passing agent profile."
+        );
+    }
+    if !calibrated.supports_tools {
+        eprintln!(
+            "  This model has no native tool protocol; temperature checks covered text and JSON only."
+        );
+    }
     eprintln!(
         "  CPU {} / GPU {} layers; RAM {}; VRAM {}",
         plan.cpu_layers,
@@ -1139,13 +1173,14 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
         "optimization cancelled; configuration preserved"
     );
     let report = serde_json::json!({
-        "schema_version": 1, "lmrs_version": env!("CARGO_PKG_VERSION"),
+        "schema_version": 2, "lmrs_version": env!("CARGO_PKG_VERSION"),
         "minimum_context": minimum, "cpu": hw.cpu_model, "physical_cores": hw.physical_cores,
         "logical_cores": hw.logical_cores, "available_ram": hw.mem_available_bytes,
         "gpus": gpus.iter().map(|g| serde_json::json!({"index":g.index,"name":g.name,"free_bytes":g.free_bytes,"total_bytes":g.total_bytes})).collect::<Vec<_>>(),
         "selected": selected, "evaluations": evaluations, "failures": failures, "trials": trials,
         "allow_download": allow_download, "candidates": candidates.iter().map(|m| &m.selection).collect::<Vec<_>>(),
         "requested_model": args.model,
+        "temperature_calibration": temperature_calibration,
         "scope": if fixed_model {
             "Bounded hardware-profile search for the selected model and short interactive benchmarks; no maximum-context quality guarantee."
         } else {

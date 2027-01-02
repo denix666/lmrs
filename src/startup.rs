@@ -17,7 +17,7 @@ use std::time::Instant;
 #[derive(Args, Debug, Default)]
 pub struct ServerArgs {
     /// Benchmark a fresh hardware profile (minimum 32k); optionally fix the model with --model
-    #[arg(long, conflicts_with_all = ["memory_plan", "select_model", "select_backend", "backend", "gpu_device", "gpu_devices", "gpu_split", "gpu_layers", "gpu_memory_mib_per_device", "gpu_layer_split", "gpu_transfer", "rope_scaling", "rope_factor", "rope_original_ctx", "yarn_beta_fast", "yarn_beta_slow", "yarn_attention_factor", "kv_cache_type", "gpu_weight_type", "ram_offload", "no_ram_offload", "gpu_memory_mib", "ram_memory_mib", "attention_block_size", "slots", "threads", "thinking", "no_thinking"])]
+    #[arg(long, conflicts_with_all = ["memory_plan", "select_model", "select_backend", "backend", "gpu_device", "gpu_devices", "gpu_split", "gpu_layers", "gpu_memory_mib_per_device", "gpu_layer_split", "gpu_transfer", "rope_scaling", "rope_factor", "rope_original_ctx", "yarn_beta_fast", "yarn_beta_slow", "yarn_attention_factor", "kv_cache_type", "gpu_weight_type", "ram_offload", "no_ram_offload", "gpu_memory_mib", "ram_memory_mib", "attention_block_size", "slots", "threads", "temperature", "thinking", "no_thinking"])]
     pub optimize: bool,
     /// Print a capacity plan without allocating caches, saving config or serving
     #[arg(long)]
@@ -50,6 +50,9 @@ pub struct ServerArgs {
     /// Compute threads (0 = auto: all logical CPUs)
     #[arg(long)]
     pub threads: Option<usize>,
+    /// Saved default temperature (0..2); explicit API values override it
+    #[arg(long, value_parser = crate::sampler::parse_temperature)]
+    pub temperature: Option<f64>,
     /// Enable Qwen3 thinking by default
     #[arg(long, conflicts_with = "no_thinking")]
     pub thinking: bool,
@@ -95,6 +98,9 @@ impl ServerArgs {
         }
         if let Some(threads) = self.threads {
             cfg.threads = threads;
+        }
+        if let Some(temperature) = self.temperature {
+            cfg.temperature = temperature;
         }
         if self.thinking {
             cfg.enable_thinking = true;
@@ -662,6 +668,7 @@ async fn start(
         engine,
         listener.context("listener was not bound")?,
         cfg.enable_thinking,
+        cfg.temperature,
     )
     .await
 }

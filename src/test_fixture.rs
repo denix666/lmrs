@@ -234,6 +234,112 @@ pub fn mistral_model(format: crate::mistral::Format, quantized: bool) -> PathBuf
     write_gguf(meta, tensors)
 }
 
+/// A deterministic protocol fixture: emit a scripted tool call after a user
+/// prompt, then acknowledge the client's tool-error result on the next step.
+pub fn tool_feedback_model(name: &str, arguments: &str, acknowledgement: &str) -> PathBuf {
+    let mut meta = mistral_tokenizer(crate::mistral::Format::Tekken);
+    let (vocab, ids) = {
+        let V::Array(tokens) = &mut meta
+            .iter_mut()
+            .find(|(key, _)| key == "tokenizer.ggml.tokens")
+            .unwrap()
+            .1
+        else {
+            unreachable!()
+        };
+        for token in [name, arguments, acknowledgement] {
+            tokens.push(V::String(token.into()));
+        }
+        let names = [
+            "[/INST]",
+            "[TOOL_CALLS]",
+            name,
+            "[ARGS]",
+            arguments,
+            "[/TOOL_RESULTS]",
+            acknowledgement,
+            "</s>",
+        ];
+        let ids: Vec<usize> = names
+            .iter()
+            .map(|name| {
+                tokens
+                    .iter()
+                    .position(|v| v.as_str() == Some(*name))
+                    .unwrap()
+            })
+            .collect();
+        (tokens.len(), ids)
+    };
+    let V::Array(types) = &mut meta
+        .iter_mut()
+        .find(|(key, _)| key == "tokenizer.ggml.token_type")
+        .unwrap()
+        .1
+    else {
+        unreachable!()
+    };
+    types.extend([V::I32(1), V::I32(1), V::I32(1)]);
+    for (key, value) in [
+        ("block_count", 1),
+        ("context_length", 65536),
+        ("embedding_length", 32),
+        ("feed_forward_length", 64),
+        ("attention.head_count", 4),
+        ("attention.head_count_kv", 1),
+        ("attention.key_length", 8),
+        ("attention.value_length", 8),
+        ("rope.dimension_count", 8),
+    ] {
+        meta.push((format!("mistral3.{key}"), V::U32(value)));
+    }
+    meta.push((
+        "mistral3.attention.layer_norm_rms_epsilon".into(),
+        V::F32(1e-5),
+    ));
+    let mut embedding = vec![0.0f32; vocab * 32];
+    let mut output = vec![0.0f32; vocab * 32];
+    let transitions = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 7), (5, 6), (6, 7)];
+    for (column, (from, to)) in transitions.into_iter().enumerate() {
+        embedding[ids[from] * 32 + column] = 1.0;
+        output[ids[to] * 32 + column] = 100.0;
+    }
+    let mut tensors = Vec::new();
+    let mut add = |name: &str, dims: Vec<usize>, values: Vec<f32>| {
+        tensors.push((
+            name.into(),
+            dims,
+            quant::GGML_TYPE_F32,
+            values.into_iter().flat_map(f32::to_le_bytes).collect(),
+        ));
+    };
+    add("token_embd.weight", vec![32, vocab], embedding);
+    add("output.weight", vec![32, vocab], output);
+    for name in [
+        "output_norm.weight",
+        "blk.0.attn_norm.weight",
+        "blk.0.ffn_norm.weight",
+    ] {
+        add(name, vec![32], vec![1.0; 32]);
+    }
+    for (name, cols, rows) in [
+        ("attn_q", 32, 32),
+        ("attn_k", 32, 8),
+        ("attn_v", 32, 8),
+        ("attn_output", 32, 32),
+        ("ffn_gate", 32, 64),
+        ("ffn_up", 32, 64),
+        ("ffn_down", 64, 32),
+    ] {
+        add(
+            &format!("blk.0.{name}.weight"),
+            vec![cols, rows],
+            vec![0.0; cols * rows],
+        );
+    }
+    write_gguf(meta, tensors)
+}
+
 fn hybrid_fixture(quantized: bool, wide_delta: bool, dense: bool, context: u32) -> PathBuf {
     let key_heads = if wide_delta {
         16

@@ -22,6 +22,8 @@ const RESPONSIVE_PREFILL_CHUNK: usize = 32;
 pub struct GenerationRequest {
     pub initial_reasoning: bool,
     pub tool_schemas: Vec<serde_json::Value>,
+    /// History IDs reserved by formats with compact tool-call identifiers.
+    pub prior_tool_call_ids: Vec<String>,
     pub id: String,
     pub prompt_tokens: Vec<u32>,
     pub turn_checkpoint: Option<usize>,
@@ -281,6 +283,11 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
             }
             prefixes[free].truncate(cached_tokens);
             let sampler = Sampler::new(req.sampling.seed);
+            let mut parser = match model.tok.mistral_format() {
+                Some(format) => OutputParser::for_mistral(format, &req.tool_schemas),
+                None => OutputParser::for_request(req.initial_reasoning, &req.tool_schemas),
+            };
+            parser.reserve_tool_call_ids(&req.prior_tool_call_ids);
             let slot_state = GenState {
                 id: req.id,
                 started: Instant::now(),
@@ -294,10 +301,7 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
                 sampling: req.sampling,
                 sampler,
                 stop_gate: StopGate::new(req.stop),
-                parser: match model.tok.mistral_format() {
-                    Some(format) => OutputParser::for_mistral(format, &req.tool_schemas),
-                    None => OutputParser::for_request(req.initial_reasoning, &req.tool_schemas),
-                },
+                parser,
                 decoder: ByteDecoder::new(),
                 generated: Vec::new(),
                 completion_tokens: 0,
@@ -661,13 +665,15 @@ fn finish_gen(slot_state: &mut GenState, reason: &str) {
         let deltas = slot_state.parser.feed(&held);
         emit_deltas(slot_state, deltas);
     }
-    let deltas = slot_state.parser.finish();
+    let deltas = slot_state
+        .parser
+        .finish_with_eos(reason == "stop" && !slot_state.stop_gate.is_stopped());
     emit_deltas(slot_state, deltas);
     let tool_stats = slot_state.parser.tool_parse_stats();
-    if tool_stats.repaired > 0 || tool_stats.malformed > 0 {
+    if tool_stats.repaired > 0 || tool_stats.malformed > 0 || tool_stats.unknown > 0 {
         eprintln!(
-            "[engine] id={} repaired_tool_calls={} malformed_tool_calls={}",
-            slot_state.id, tool_stats.repaired, tool_stats.malformed
+            "[engine] id={} repaired_tool_calls={} malformed_tool_calls={} unknown_tool_calls={}",
+            slot_state.id, tool_stats.repaired, tool_stats.malformed, tool_stats.unknown
         );
     }
     let final_reason = if slot_state.parser.tool_calls() > 0 && reason == "stop" {
@@ -759,6 +765,7 @@ mod tests {
                     id: "hybrid-prefix".into(),
                     initial_reasoning: false,
                     tool_schemas: Vec::new(),
+                    prior_tool_call_ids: Vec::new(),
                     prompt_tokens,
                     turn_checkpoint: None,
                     max_tokens: 4,
@@ -870,6 +877,7 @@ mod tests {
                     id: "chat-turn-checkpoint".into(),
                     initial_reasoning: false,
                     tool_schemas: Vec::new(),
+                    prior_tool_call_ids: Vec::new(),
                     prompt_tokens: tokens,
                     turn_checkpoint: Some(boundary),
                     max_tokens: 4,
@@ -978,6 +986,7 @@ mod tests {
                 .submit(GenerationRequest {
                     initial_reasoning: false,
                     tool_schemas: Vec::new(),
+                    prior_tool_call_ids: Vec::new(),
                     id: "gpu-slot-regression".into(),
                     prompt_tokens: engine.tokenizer.encode(&prompt),
                     turn_checkpoint: None,

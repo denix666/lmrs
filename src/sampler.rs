@@ -1,6 +1,22 @@
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const DEFAULT_TEMPERATURE: f64 = 1.0;
+
+pub fn valid_temperature(value: f64) -> bool {
+    value.is_finite() && (0.0..=2.0).contains(&value)
+}
+
+pub fn parse_temperature(input: &str) -> Result<f64, String> {
+    let value = input
+        .parse::<f64>()
+        .map_err(|_| "temperature must be a number between 0 and 2")?;
+    if !valid_temperature(value) {
+        return Err("temperature must be finite and between 0 and 2".into());
+    }
+    Ok(value)
+}
+
 /// Sampling parameters compatible with OpenAI request knobs plus Qwen extras.
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
@@ -14,7 +30,7 @@ pub struct SamplingParams {
 impl Default for SamplingParams {
     fn default() -> Self {
         Self {
-            temperature: 1.0,
+            temperature: DEFAULT_TEMPERATURE as f32,
             top_p: 1.0,
             top_k: 0,
             repetition_penalty: 1.0,

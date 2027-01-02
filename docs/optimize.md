@@ -9,7 +9,8 @@ lmrs --optimize
 ```
 
 The interactive wizard builds a fresh compute profile for the current machine,
-compares actual inference measurements, recommends a model and launch settings,
+compares actual inference measurements, calibrates a default temperature,
+recommends a model and launch settings,
 and starts the server after confirmation. No knowledge of GPU layer counts,
 KV formats or thread counts is required.
 
@@ -21,7 +22,7 @@ lmrs --optimize --ctx-size 64k
 ```
 
 A smaller value is rejected. Existing context, model, backend, memory limits,
-GPU selections, slots, threads, cache formats and RoPE overrides are ignored.
+GPU selections, slots, threads, cache formats, temperature and RoPE overrides are ignored.
 Only a valid saved API address and port are retained. `--host` and `--port`
 override those listener settings explicitly. Malformed configuration does not
 prevent optimization; its original bytes are still preserved in the backup.
@@ -92,10 +93,14 @@ ignored; only the explicit model argument fixes the selection.
    models. Refine the best verified profile's threads, attention block size,
    weight/KV formats, supported split modes, slots and context in two rounds,
    combining improvements. Keep a verified fallback while testing new variants.
-6. Show the recommendation, measured rates, CPU/GPU placement, memory plan and
+6. Calibrate the selected model/profile's default temperature using text, JSON
+   and supported tool checks at 0, 0.2, 0.4 and 0.7. Prefer more successful checks,
+   then a lower temperature. See [temperature calibration](temperature.md).
+7. Show the recommendation, measured rates, CPU/GPU placement, memory plan,
+   temperature and control-test score, and
    API address. Confirmation applies the profile and starts the server.
 
-`lmrs serve --optimize` uses the same workflow. Manual compute overrides and
+`lmrs serve --optimize` uses the same workflow. Manual compute/temperature overrides and
 interactive model/backend selection flags conflict with `--optimize`; use normal
 startup for expert-controlled configurations.
 
@@ -177,19 +182,25 @@ in place. Failure to create a durable backup prevents replacement. An I/O error
 after the atomic commit is reported with the installed state; the backup remains
 available for recovery.
 
-A timestamped `optimization_*.json` report records hardware, candidates,
+A timestamped `optimization_*.json` report (schema version 2) records hardware, candidates,
 measurements, failed trials and the selected settings. `requested_model` records
 the explicit model argument, or `null` for automatic catalog selection. Local
 candidate and configuration paths are absolute. A report may remain if
 later startup fails; it is a measurement record, not evidence that a configuration
 was committed. Subsequent ordinary launches use the saved profile directly.
 
+`temperature_calibration` records all completed temperature trials, fixed seeds,
+individual answers/tool calls, pass/fail reasons and worker failures. The selected
+server default is also stored in `selected.config.temperature`. The `trials`
+counter at the report root counts performance probes; temperature control samples
+are listed separately.
+
 To restore an earlier profile, stop the server and copy the chosen `config.bak_*`
 over `config.toml`, then start the server normally.
 
 ## Validation
 
-The CPU-only and CPU/CUDA builds each passed 73 ordinary tests. Optimizer-specific
+The CPU-only and CPU/CUDA builds each passed 86 ordinary tests. Optimizer-specific
 checks cover CPU-only/low-memory cases, nonzero GPU ordinals, asymmetric GPU
 capacities, multi-GPU mode generation, measured GPU calibration, the 32k floor,
 longer-prompt fallback selection, cancellation, raw backups, timestamp collisions,
@@ -199,6 +210,11 @@ Fixed-model regressions cover all CLI entrypoints, catalog aliases and exact
 quantization selection, low-memory selection without substitution, local GGUF
 validation, native context limits, path retention through exact planning and
 refinement, and rejection of profiles outside the selected candidate set.
+Temperature regressions cover reliability ranking, lower-temperature tie breaking,
+worker failures, incomplete/duplicate samples, the 32k floor, models without native
+tools, and strict response/tool validation. An isolated full wizard run verified
+four temperature workers, persistence, health metadata and byte-exact backups.
+HTTP acceptance covered omitted/null defaults, explicit overrides and invalid values.
 
 A terminal-driven fixed-model acceptance run used a small supported local GGUF
 with CUDA hidden and isolated configuration. It completed 22 probes, retained the

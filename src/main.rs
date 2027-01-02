@@ -3,6 +3,7 @@
 mod backend;
 mod bench;
 mod cache;
+mod calibration;
 mod catalog;
 mod chat;
 mod config;
@@ -59,6 +60,9 @@ enum Commands {
     /// Internal isolated optimization worker (JSON request/result on stdio)
     #[command(hide = true)]
     OptimizeProbe,
+    /// Internal isolated temperature-calibration worker
+    #[command(hide = true)]
+    OptimizeTemperatureProbe,
     /// Detect hardware and show recommended models
     Detect {
         /// Context size to use for memory estimates
@@ -130,6 +134,7 @@ fn main() -> Result<()> {
     };
     match command {
         Commands::OptimizeProbe => optimize::probe(),
+        Commands::OptimizeTemperatureProbe => calibration::probe(),
         Commands::Detect { ctx_size, slots } => cmd_detect(ctx_size, slots),
         Commands::Models { ctx_size, slots } => cmd_models(ctx_size, slots),
         Commands::Pull { model } => cmd_pull(&model),
@@ -389,6 +394,7 @@ mod cli_tests {
         for arguments in [
             vec!["lmrs", "--optimize", "--backend", "cpu"],
             vec!["lmrs", "--optimize", "--threads", "2"],
+            vec!["lmrs", "--optimize", "--temperature", "0.2"],
             vec!["lmrs", "--optimize", "--memory-plan"],
             vec!["lmrs", "--optimize", "--model", "example", "--threads", "2"],
             vec!["lmrs", "run", "example", "--optimize", "--select-model"],
@@ -429,6 +435,19 @@ mod cli_tests {
                 assert_eq!(options.ctx_size, Some(65536));
             }
         }
+    }
+
+    #[test]
+    fn server_temperature_parses_zero_and_rejects_nonfinite_or_out_of_range_values() {
+        let cli = Cli::try_parse_from(["lmrs", "--temperature", "0"]).unwrap();
+        assert_eq!(cli.server.temperature, Some(0.0));
+        for value in ["nan", "inf", "-0.1", "2.1", "text"] {
+            assert!(Cli::try_parse_from(["lmrs", "--temperature", value]).is_err());
+        }
+        let cli = Cli::try_parse_from(["lmrs", "serve", "--temperature", "0.2"]).unwrap();
+        assert!(
+            matches!(cli.command, Some(Commands::Serve(options)) if options.temperature == Some(0.2))
+        );
     }
 
     #[test]

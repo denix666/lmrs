@@ -28,6 +28,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 struct AppState {
     engine: Arc<EngineHandle>,
     enable_thinking: bool,
+    temperature: f64,
     created: u64,
 }
 
@@ -42,7 +43,7 @@ struct ChatCompletionRequest {
     #[serde(default)]
     tool_choice: Option<Value>,
     #[serde(default)]
-    temperature: Option<f32>,
+    temperature: Option<f64>,
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
@@ -129,6 +130,7 @@ pub async fn run_server(
     engine: EngineHandle,
     listener: tokio::net::TcpListener,
     enable_thinking: bool,
+    temperature: f64,
 ) -> Result<()> {
     let address = listener
         .local_addr()
@@ -138,6 +140,7 @@ pub async fn run_server(
     let state = AppState {
         engine: Arc::new(engine),
         enable_thinking,
+        temperature,
         created: unix_now(),
     };
     let app = Router::new()
@@ -165,6 +168,7 @@ pub async fn run_server(
         "  OpenAI-compatible endpoint: POST http://{display_host}:{actual_port}/v1/chat/completions"
     );
     eprintln!("  models endpoint: GET http://{display_host}:{actual_port}/v1/models");
+    eprintln!("  default temperature: {temperature}");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -209,6 +213,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "rope": info.rope,
         "memory": info.memory,
         "architecture":info.architecture,
+        "default_temperature":state.temperature,
     }))
 }
 
@@ -248,6 +253,15 @@ async fn chat_completions(
         }
     };
     let info = state.engine.info.clone();
+    let temperature = req.temperature.unwrap_or(state.temperature);
+    if !crate::sampler::valid_temperature(temperature) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "temperature must be finite and between 0 and 2",
+            "invalid_request_error",
+            Some("invalid_temperature"),
+        );
+    }
 
     if req.messages.is_empty() {
         return error_response(
@@ -385,7 +399,7 @@ async fn chat_completions(
         .map(StopField::into_vec)
         .unwrap_or_default();
     let sampling = SamplingParams {
-        temperature: req.temperature.unwrap_or(1.0),
+        temperature: temperature as f32,
         top_p: req.top_p.unwrap_or(1.0),
         top_k: req.top_k.unwrap_or(0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0).max(0.01),
@@ -423,6 +437,18 @@ async fn chat_completions(
     let gen_req = GenerationRequest {
         initial_reasoning: hybrid && enable_thinking,
         tool_schemas: tools.unwrap_or_default().to_vec(),
+        prior_tool_call_ids: req
+            .messages
+            .iter()
+            .flat_map(|message| {
+                message
+                    .tool_calls
+                    .iter()
+                    .flatten()
+                    .filter_map(|call| call.id.clone())
+                    .chain(message.tool_call_id.clone())
+            })
+            .collect(),
         id: id.clone(),
         prompt_tokens,
         turn_checkpoint,

@@ -28,6 +28,8 @@ pub struct Config {
     pub threads: usize,
     /// Default thinking mode for Qwen3 when a request does not specify it.
     pub enable_thinking: bool,
+    /// Default sampling temperature when an API request does not specify one.
+    pub temperature: f64,
 }
 
 impl Default for Config {
@@ -43,6 +45,7 @@ impl Default for Config {
             slots: 2,
             threads: 0,
             enable_thinking: false,
+            temperature: crate::sampler::DEFAULT_TEMPERATURE,
         }
     }
 }
@@ -245,6 +248,10 @@ impl Config {
         );
         ensure!(self.slots > 0, "slots must be at least 1");
         ensure!(
+            crate::sampler::valid_temperature(self.temperature),
+            "temperature must be finite and between 0 and 2"
+        );
+        ensure!(
             self.model.as_ref().is_none_or(|m| !m.trim().is_empty()),
             "model must not be empty"
         );
@@ -296,6 +303,32 @@ impl Config {
 mod tests {
     use super::*;
 
+    #[test]
+    fn temperature_is_backward_compatible_persistent_and_validated() {
+        let old: Config = toml::from_str("model='local-model'\nctx_size=32768\n").unwrap();
+        assert_eq!(old.temperature, 1.0);
+        for temperature in [0.0, 0.2, 0.4, 0.7, 2.0] {
+            let cfg = Config {
+                temperature,
+                ..old.clone()
+            };
+            cfg.validate().unwrap();
+            let saved = toml::to_string_pretty(&cfg).unwrap();
+            let parsed: Config = toml::from_str(&saved).unwrap();
+            assert_eq!(parsed.temperature, temperature);
+        }
+        for temperature in [-0.1, 2.01, f64::NAN, f64::INFINITY] {
+            assert!(
+                Config {
+                    temperature,
+                    ..old.clone()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+    }
+
     fn persistence_path() -> PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::var_os("LMRS_TEST_TMPDIR")
@@ -313,15 +346,17 @@ mod tests {
     #[test]
     fn optimized_save_preserves_raw_backup_and_resets_compute_settings() {
         let path = persistence_path();
-        let original = b"# keep this exact backup\nhost='127.0.0.1'\nport=12345\nmodel='old-model'\nbackend='cpu'\nctx_size=512\nthreads=99\nslots=7\ngpu_memory_mib=1\n";
+        let original = b"# keep this exact backup\nhost='127.0.0.1'\nport=12345\nmodel='old-model'\nbackend='cpu'\nctx_size=512\nthreads=99\nslots=7\ngpu_memory_mib=1\ntemperature=nan\n";
         fs::write(&path, original).unwrap();
         let snapshot = ConfigSnapshot::read(&path).unwrap();
         let mut cfg = snapshot.fresh_config();
         assert_eq!((cfg.host.as_str(), cfg.port), ("127.0.0.1", 12345));
         assert!(cfg.model.is_none() && cfg.context.gpu_memory_mib.is_none());
         assert_eq!((cfg.threads, cfg.slots), (0, 2));
+        assert_eq!(cfg.temperature, 1.0);
         cfg.ctx_size = crate::optimize::MIN_CONTEXT;
         cfg.model = Some("qwen3.5-2b-q4_k_m".into());
+        cfg.temperature = 0.2;
         let stamp = "2026-12-31_12-30-00.000+0200";
         let backup = save_at(&cfg, &path, Some(&snapshot), stamp)
             .unwrap()
@@ -334,6 +369,7 @@ mod tests {
         let saved: Config = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((saved.ctx_size, saved.port), (32768, 12345));
         assert_eq!(saved.model, cfg.model);
+        assert_eq!(saved.temperature, 0.2);
 
         let second = ConfigSnapshot::read(&path).unwrap();
         cfg.threads = 6;

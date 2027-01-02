@@ -33,12 +33,32 @@ ctx_size = 16384
 slots = 2
 threads = 0          # 0 = auto (all logical CPUs)
 enable_thinking = false
+temperature = 1.0    # API default; --optimize calibrates this value
 rope_scaling = "auto"
 kv_cache_type = "auto" # CPU: f32, CUDA: f16
 gpu_weight_type = "auto"
 ram_offload = false
 attention_block_size = 16384
 ```
+
+## Default temperature
+
+Set a persistent server default with:
+
+```bash
+lmrs serve --temperature 0
+```
+
+The value must be finite and between 0 and 2. An omitted or `null` API
+`temperature` uses this saved value; an explicit API value overrides it for that
+request. `/health` reports `default_temperature`, and request logs show the
+effective temperature.
+
+Existing configurations without this field keep the previous default of 1.0.
+`--optimize` ignores the old temperature and measures candidates for the selected
+model/profile. See [temperature calibration](temperature.md). `--temperature`
+is a server option and conflicts with `--optimize`; performance benchmarks keep
+their deterministic greedy decoding.
 
 ## Context capacity
 
