@@ -129,11 +129,11 @@ impl Sampler {
             let mut acc = 0.0f64;
             for (i, &w) in work.iter().enumerate() {
                 acc += w as f64;
-                if acc >= target {
+                if w > 0.0 && acc > target {
                     return i as u32;
                 }
             }
-            return (n - 1) as u32;
+            return work.iter().rposition(|w| *w > 0.0).unwrap_or(0) as u32;
         }
 
         // Build sorted candidate list by probability descending.
@@ -166,7 +166,7 @@ impl Sampler {
         let mut acc = 0.0f64;
         for (p, id) in probs {
             acc += p as f64;
-            if acc >= target {
+            if p > 0.0 && acc > target {
                 return id;
             }
         }
@@ -184,4 +184,26 @@ fn argmax(values: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn zero_random_draw_cannot_select_a_masked_token() {
+        for top_p in [1.0, 0.9] {
+            let mut sampler = Sampler { state: 0 };
+            assert_eq!(
+                sampler.sample(
+                    &[f32::NEG_INFINITY, 3.0, f32::NEG_INFINITY],
+                    &SamplingParams {
+                        top_p,
+                        ..Default::default()
+                    },
+                    &[]
+                ),
+                1
+            );
+        }
+    }
 }

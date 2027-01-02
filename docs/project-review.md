@@ -75,6 +75,11 @@ and T4 results belong to the earlier validation described in that document.
 
 ## Prioritized improvements
 
+Serving admission/output limits, runtime diagnostics, preprocessing isolation and
+GGUF structural validation have since been implemented in 0.2.7. The original
+findings below are retained as historical context; see [serving reliability](serving.md)
+for the current behavior and acceptance scope.
+
 Priorities: **P1** correctness/reliability or acceptance gap, **P2** performance
 and maintainability. Effort is relative: small, medium, or large; it is not a
 delivery-time estimate.

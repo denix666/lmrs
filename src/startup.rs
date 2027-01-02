@@ -53,6 +53,15 @@ pub struct ServerArgs {
     /// Saved default temperature (0..2); explicit API values override it
     #[arg(long, value_parser = crate::sampler::parse_temperature)]
     pub temperature: Option<f64>,
+    /// Additional accepted API model identifier (repeat for multiple aliases)
+    #[arg(long = "model-alias")]
+    pub model_aliases: Vec<String>,
+    /// Constrain tool-call names and arguments by default
+    #[arg(long)]
+    pub constrain_tools: bool,
+    /// Task suite used for temperature calibration and quality evaluation
+    #[arg(long, value_enum)]
+    pub quality_profile: Option<crate::quality::Profile>,
     /// Enable Qwen3 thinking by default
     #[arg(long, conflicts_with = "no_thinking")]
     pub thinking: bool,
@@ -62,7 +71,7 @@ pub struct ServerArgs {
 }
 
 impl ServerArgs {
-    fn apply(self, mut cfg: Config) -> Config {
+    pub(crate) fn apply(self, mut cfg: Config) -> Config {
         if self.gpu_device.is_some() || self.select_backend {
             cfg.context.gpu_devices = None;
             cfg.context.gpu_memory_mib_per_device.clear();
@@ -101,6 +110,15 @@ impl ServerArgs {
         }
         if let Some(temperature) = self.temperature {
             cfg.temperature = temperature;
+        }
+        if !self.model_aliases.is_empty() {
+            cfg.model_aliases = self.model_aliases;
+        }
+        if self.constrain_tools {
+            cfg.constrain_tools = true;
+        }
+        if let Some(profile) = self.quality_profile {
+            cfg.quality_profile = profile;
         }
         if self.thinking {
             cfg.enable_thinking = true;
@@ -652,7 +670,13 @@ async fn start(
             human_bytes(hw.mem_available_bytes)
         );
     }
-    let engine = engine::spawn_engine(model, model_id.to_string(), cfg.slots, threads)?;
+    let engine = engine::spawn_engine_with_options(
+        model,
+        model_id.to_string(),
+        cfg.slots,
+        threads,
+        cfg.serving.clone(),
+    )?;
     if let Some(snapshot) = &optimized_snapshot {
         if let Some(backup) = cfg.save_optimized(snapshot)? {
             eprintln!("Previous configuration backed up to {}", backup.display());
@@ -669,6 +693,8 @@ async fn start(
         listener.context("listener was not bound")?,
         cfg.enable_thinking,
         cfg.temperature,
+        cfg.model_aliases,
+        cfg.constrain_tools,
     )
     .await
 }

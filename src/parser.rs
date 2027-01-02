@@ -114,6 +114,7 @@ pub struct OutputParser {
     trim_before_content: bool,
     tool_index: usize,
     finished: bool,
+    parse_tools: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -135,6 +136,7 @@ impl OutputParser {
             trim_before_content: false,
             tool_index: 0,
             finished: false,
+            parse_tools: true,
         }
     }
 
@@ -148,6 +150,7 @@ impl OutputParser {
 
     pub fn for_request(initial_reasoning: bool, tools: &[Value]) -> Self {
         let mut parser = Self::new();
+        parser.parse_tools = !tools.is_empty();
         if initial_reasoning {
             parser.mode = Mode::Reasoning;
             parser.skip_leading_newlines = true;
@@ -314,7 +317,7 @@ impl OutputParser {
                         }
                         return;
                     }
-                    if let Some(pos) = self.buf.find(TOOL_OPEN) {
+                    if let Some(pos) = self.buf.find(TOOL_OPEN).filter(|_| self.parse_tools) {
                         if pos > 0 {
                             let text: String = self.buf[..pos].to_string();
                             self.buf.drain(..pos);
@@ -345,7 +348,7 @@ impl OutputParser {
                     return;
                 }
                 Mode::ToolCall => {
-                    if let Some(pos) = self.buf.find(TOOL_CLOSE) {
+                    if let Some(pos) = tool_close_position(&self.buf) {
                         let raw: String = self.buf[..pos].trim().to_string();
                         self.buf.drain(..pos + TOOL_CLOSE.len());
                         self.emit_tool(&raw, true, out);
@@ -407,6 +410,31 @@ impl OutputParser {
             }
         }
     }
+}
+
+/// JSON string contents may contain the native closing tag literally.
+fn tool_close_position(text: &str) -> Option<usize> {
+    if text.trim_start().starts_with("<function=") {
+        return text.find(TOOL_CLOSE);
+    }
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, byte) in text.bytes().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else if byte == b'"' {
+            quoted = true;
+        } else if byte == b'<' && text[index..].starts_with(TOOL_CLOSE) {
+            return Some(index);
+        }
+    }
+    None
 }
 
 /// Insert at most two missing closing delimiters. Strings, keys, values and
@@ -676,6 +704,40 @@ pub(crate) fn next_mistral_tool_call_id() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn disabled_tools_and_json_string_delimiters_remain_unambiguous() {
+        let text = r#"<tool_call>{"name":"echo","arguments":{"text":"</tool_call> and \"quoted\""}}</tool_call>"#;
+        let tools = [json!({"function":{"name":"echo"}})];
+        let mut parser = OutputParser::for_request(false, &tools);
+        let mut output = Vec::new();
+        for character in text.chars() {
+            output.extend(parser.feed(&character.to_string()));
+        }
+        output.extend(parser.finish());
+        assert_eq!(parser.tool_calls(), 1);
+        let Delta::ToolCall { arguments, .. } = &output[0] else {
+            panic!("missing call")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(arguments).unwrap()["text"],
+            "</tool_call> and \"quoted\""
+        );
+        let mut parser = OutputParser::for_request(false, &[]);
+        let mut output = parser.feed(text);
+        output.extend(parser.finish());
+        assert_eq!(parser.tool_calls(), 0);
+        assert_eq!(
+            output
+                .into_iter()
+                .filter_map(|d| match d {
+                    Delta::Content(s) => Some(s),
+                    _ => None,
+                })
+                .collect::<String>(),
+            text
+        );
+    }
 
     #[test]
     fn unknown_json_tool_calls_are_forwarded_and_counted() {

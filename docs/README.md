@@ -9,6 +9,8 @@
 | [Getting started](getting-started.md) | Requirements, builds, first launch, model selection and upgrading from 0.1.x. |
 | [Automatic setup](optimize.md) | Measured hardware tuning, context ≥32k and timestamped configuration backups. |
 | [Temperature](temperature.md) | Server-side sampling defaults and measured agent-temperature calibration. |
+| [Quality profiles](quality.md) | Task profiles, independent validation, multi-turn cases and reproducible evaluation reports. |
+| [Structured output](structured-output.md) | Shared native protocols, JSON Schema, constrained tools and explicit model aliases. |
 | [CLI reference](cli.md) | Commands and server options. |
 | [Model catalog](models.md) | All model choices, memory-fit statuses and Qwen3.5-9B artifact details. |
 | [Mistral models](mistral.md) | Mistral 7B / Ministral 3 support, tokenization, chat/tools and validation. |
@@ -18,6 +20,7 @@
 | [Mixed CPU/GPU](cpu-gpu.md) | Partial GPU layer placement, RAM/VRAM planning and cache behavior. |
 | [Multi-GPU](multi-gpu.md) | Layer/tensor/expert placement, transport and hardware acceptance. |
 | [HTTP API](api.md) | Endpoints, request examples, streaming, thinking, tools and prefix caching. |
+| [Serving reliability](serving.md) | Admission/output budgets, deadlines, cancellation, readiness and runtime metrics. |
 | [Client integration](clients.md) | OpenAI-compatible clients, OpenCode, Magpie and context-limit troubleshooting. |
 
 ## Development and measurements

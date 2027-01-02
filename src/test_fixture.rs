@@ -236,7 +236,12 @@ pub fn mistral_model(format: crate::mistral::Format, quantized: bool) -> PathBuf
 
 /// A deterministic protocol fixture: emit a scripted tool call after a user
 /// prompt, then acknowledge the client's tool-error result on the next step.
-pub fn tool_feedback_model(name: &str, arguments: &str, acknowledgement: &str) -> PathBuf {
+pub fn tool_feedback_model(
+    name: &str,
+    arguments: &str,
+    acknowledgement: &str,
+    repeat: bool,
+) -> PathBuf {
     let mut meta = mistral_tokenizer(crate::mistral::Format::Tekken);
     let (vocab, ids) = {
         let V::Array(tokens) = &mut meta
@@ -299,7 +304,34 @@ pub fn tool_feedback_model(name: &str, arguments: &str, acknowledgement: &str) -
     ));
     let mut embedding = vec![0.0f32; vocab * 32];
     let mut output = vec![0.0f32; vocab * 32];
-    let transitions = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 7), (5, 6), (6, 7)];
+    // If constraints mask the scripted transition, prefer visible JSON bytes
+    // over arbitrary padding. Strong scripted transitions still dominate.
+    let V::Array(vocabulary) = &meta
+        .iter()
+        .find(|(key, _)| key == "tokenizer.ggml.tokens")
+        .unwrap()
+        .1
+    else {
+        unreachable!()
+    };
+    for (id, token) in vocabulary.iter().enumerate() {
+        embedding[id * 32 + 31] = 1.0;
+        if token
+            .as_str()
+            .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_graphic())
+        {
+            output[id * 32 + 31] = 0.001;
+        }
+    }
+    let transitions = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, if repeat { 4 } else { 7 }),
+        (5, 6),
+        (6, 7),
+    ];
     for (column, (from, to)) in transitions.into_iter().enumerate() {
         embedding[ids[from] * 32 + column] = 1.0;
         output[ids[to] * 32 + column] = 100.0;

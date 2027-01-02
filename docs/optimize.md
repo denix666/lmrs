@@ -93,12 +93,20 @@ ignored; only the explicit model argument fixes the selection.
    models. Refine the best verified profile's threads, attention block size,
    weight/KV formats, supported split modes, slots and context in two rounds,
    combining improvements. Keep a verified fallback while testing new variants.
-6. Calibrate the selected model/profile's default temperature using text, JSON
-   and supported tool checks at 0, 0.2, 0.4 and 0.7. Prefer more successful checks,
-   then a lower temperature. See [temperature calibration](temperature.md).
+6. Calibrate the selected model/profile's default temperature using its task
+   suite at 0, 0.2, 0.4 and 0.7. Prefer more successful checks, then a lower
+   temperature. Run an independent validation partition after selection without
+   using its score to reselect the temperature. See [quality profiles](quality.md).
 7. Show the recommendation, measured rates, CPU/GPU placement, memory plan,
    temperature and control-test score, and
    API address. Confirmation applies the profile and starts the server.
+
+`--quality-profile balanced|text|coding|agent|extraction` selects the task suite.
+The default is `balanced`. The agent profile requires native tool support.
+`--constrain-tools` selects constrained tool generation for the resulting server
+and quality checks. Explicit `--model-alias` values are retained; saved aliases,
+quality profiles and tool-constraint defaults are reset along with the fresh
+configuration.
 
 `lmrs serve --optimize` uses the same workflow. Manual compute/temperature overrides and
 interactive model/backend selection flags conflict with `--optimize`; use normal

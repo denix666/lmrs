@@ -140,7 +140,7 @@ build. Additional checks covered:
 - Deterministic YaRN/temperature checks at positions through 262143, plus
   fragmented tool JSON, tool-result association and malformed-call handling.
 
-The updated compatibility suites pass 106 ordinary tests in each build. HTTP
+The updated compatibility suites pass in CPU-only and CUDA-enabled builds. HTTP
 regressions replay captured instruction updates and histories containing IDs
 reused by older servers, while rejecting ambiguous duplicates within one group.
 A trained-model CPU HTTP test continued across a real process restart with

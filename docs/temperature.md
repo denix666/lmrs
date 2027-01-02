@@ -41,7 +41,7 @@ Each temperature runs in an isolated worker, with:
   formats, threads and slot count. All configured slots are allocated.
 - Seeds **42 and 2027** for each control case, with independent cache state.
 - `top_p=1`, `top_k=0` and repetition penalty 1, changing only temperature.
-- At most **96 generated tokens per case** and a **300-second worker deadline**.
+- At most **96 generated tokens per round** and a **300-second worker deadline**.
 - The model's native text/tool template and the same output parser used by the API.
 
 The control suite checks:
@@ -95,6 +95,10 @@ runs; the earlier unrestricted temperature-1 response contained malformed tool J
 That diagnosis covered the first agent step, not a complete game implementation.
 
 ## Acceptance result
+
+Suite version 2 adds task profiles and a separate validation partition after
+temperature selection. The historical results below use the original balanced
+suite. See [quality evaluation](quality.md) for current profiles and reports.
 
 The first physical calibration used Ministral 3 3B Q4_K_M on a Quadro P620,
 with the working 65536-context CUDA/native-weight/F16-KV profile. Each candidate

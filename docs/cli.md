@@ -14,18 +14,21 @@
 | `lmrs run <model-id>` | Select a model, download if missing, save settings and start the server. |
 | `lmrs serve [server options]` | Same first-run/saved-settings workflow as the default command. |
 | `lmrs bench [--model <id-or-path>] [--tokens N] [--prompt-tokens N] [--threads N] [--backend cpu\|cuda\|auto] [--gpu-device N]` | Measure prefill and decode throughput and print generated text. |
+| `lmrs evaluate [--model <id-or-path>] [--quality-profile NAME] [--suite FILE] [--report FILE]` | Evaluate a task suite in an isolated worker, without saving configuration; optionally enforce `--min-pass-rate`. |
 | `lmrs inspect <id-or-path>` | Dump GGUF metadata, tensor count and tokenizer info. |
 | `lmrs tokenize <id-or-path> --text "..."` | Show token ids/pieces for a prompt and verify round-trip decoding. |
 
-`threads=0` (the default) uses all logical CPUs. On SMT machines this improves
-bandwidth-bound decode throughput.
+`threads=0` (the default) uses the logical CPUs available to the process. The best
+thread count depends on the hardware and workload; `--optimize` compares measured
+candidates.
 
 ## Server options
 
 Server options: `--model <id-or-path>`, `--host`, `--port`, `--ctx-size`,
 `--slots`, `--threads`, `--backend auto|cpu|cuda`, `--gpu-device`, `--gpu-devices`,
 `--gpu-split auto|layer|tensor|expert`, `--gpu-layers all|auto|N`, `--temperature <0..2>`,
-`--thinking`, and `--no-thinking`.
+`--thinking`, `--no-thinking`, `--model-alias NAME` (repeatable), `--constrain-tools`
+and `--quality-profile balanced|text|coding|agent|extraction`.
 Use `--select-model` with the default command or `serve` to choose another model
 interactively. `--thinking` and `--no-thinking` are mutually exclusive; omitting
 both preserves the saved thinking setting.
@@ -44,3 +47,5 @@ Put subcommand options after the subcommand, for example `lmrs serve --port 9090
 - [Mixed CPU/GPU placement](cpu-gpu.md)
 - [Multi-GPU options](multi-gpu.md)
 - [Benchmarking and diagnostic variables](performance.md)
+- [Quality profiles and custom evaluation suites](quality.md)
+- [Structured generation and model aliases](structured-output.md)

@@ -1086,7 +1086,9 @@ mod tests {
             .unwrap_or_else(|_| "{\"query\":\"example\"}".into());
         let acknowledgement = std::env::var("LMRS_TOOL_FEEDBACK_REPLY")
             .unwrap_or_else(|_| "RECOVERED_UNKNOWN_TOOL".into());
-        let path = crate::test_fixture::tool_feedback_model(&name, &arguments, &acknowledgement);
+        let repeat = std::env::var_os("LMRS_TOOL_FEEDBACK_REPEAT").is_some();
+        let path =
+            crate::test_fixture::tool_feedback_model(&name, &arguments, &acknowledgement, repeat);
         std::fs::copy(path, std::env::var("LMRS_TOOL_FEEDBACK_FIXTURE").unwrap()).unwrap();
     }
 

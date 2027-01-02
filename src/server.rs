@@ -1,28 +1,31 @@
 //! OpenAI-compatible HTTP server (axum) backed by the local inference engine.
 
 use crate::chat::{self, FunctionCall, Message};
+use crate::constraints::{self, ToolChoice};
 use crate::engine::{EngineHandle, GenerationRequest, StreamEvent};
 use crate::parser::Delta;
+use crate::protocol::ChatOptions;
 use crate::sampler::SamplingParams;
+use crate::serving::{self, EventReceiver, Failure, RequestContext};
 use anyhow::{Context, Result};
+use axum::Extension;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 struct AppState {
@@ -30,6 +33,207 @@ struct AppState {
     enable_thinking: bool,
     temperature: f64,
     created: u64,
+    model_aliases: Vec<String>,
+    constrain_tools: bool,
+}
+
+#[derive(Clone)]
+struct ParsedRequest {
+    request: Arc<ChatCompletionRequest>,
+    context: Arc<RequestContext>,
+}
+
+fn failure_response(failure: Failure) -> Response {
+    let status = match failure.code {
+        "server_overloaded" => StatusCode::TOO_MANY_REQUESTS,
+        "engine_unavailable" | "queue_timeout" => StatusCode::SERVICE_UNAVAILABLE,
+        "request_timeout" | "body_timeout" => StatusCode::REQUEST_TIMEOUT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let mut response = error_response(status, failure.message, "server_error", Some(failure.code));
+    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    response
+}
+
+/// Admission precedes body buffering and CPU-heavy deserialization.
+async fn admit_request(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if !state.engine.is_ready() {
+        return failure_response(Failure::new(
+            "engine_unavailable",
+            "inference worker is unavailable",
+        ));
+    }
+    let context = match state.engine.runtime.admit(completion_id()) {
+        Ok(context) => context,
+        Err(error) => return failure_response(error),
+    };
+    let response = match tokio::time::timeout(
+        Duration::from_millis(context.runtime.limits.options.request_timeout_ms),
+        read_request(&state, request, context.clone(), next),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            context.cancel();
+            context.finish("error");
+            failure_response(Failure::new("request_timeout", "request deadline exceeded"))
+        }
+    };
+    if response.status().is_client_error() {
+        context.finish("rejected");
+    } else if response.status().is_server_error() {
+        context.finish("error");
+    }
+    hold_response(response, context)
+}
+
+/// Keep admission ownership until the response stream is drained or dropped.
+/// Small frames prevent a whole large JSON response entering the transport at once.
+fn hold_response(response: Response, context: Arc<RequestContext>) -> Response {
+    let (parts, body) = response.into_parts();
+    let source = body.into_data_stream();
+    let body = stream::unfold(
+        (source, Bytes::new(), context),
+        |(mut source, mut pending, context)| async move {
+            while pending.is_empty() {
+                match source.next().await {
+                    Some(Ok(bytes)) => pending = bytes,
+                    Some(Err(error)) => return Some((Err(error), (source, pending, context))),
+                    None => return None,
+                }
+            }
+            let bytes = pending.split_to(pending.len().min(16 * 1024));
+            Some((Ok(bytes), (source, pending, context)))
+        },
+    );
+    Response::from_parts(parts, Body::from_stream(body))
+}
+
+async fn read_request(
+    state: &AppState,
+    request: Request,
+    context: Arc<RequestContext>,
+    next: Next,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let json_content = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .map(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .is_some_and(|v| {
+            v == "application/json" || (v.starts_with("application/") && v.ends_with("+json"))
+        });
+    if !json_content {
+        return error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+            "invalid_request_error",
+            Some("invalid_content_type"),
+        );
+    }
+    let limit = context.runtime.limits.request_byte_limit;
+    let read = async {
+        let mut bytes = Vec::new();
+        let mut chunks = body.into_data_stream();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|error| {
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("cannot read request body: {error}"),
+                    "invalid_request_error",
+                    Some("invalid_body"),
+                )
+            })?;
+            if chunk.len() > limit.saturating_sub(bytes.len()) {
+                return Err(error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body byte limit exceeded",
+                    "invalid_request_error",
+                    Some("request_too_large"),
+                ));
+            }
+            if !context.reserve_input(chunk.len()) {
+                return Err(failure_response(Failure::new(
+                    "server_overloaded",
+                    "aggregate input byte limit reached",
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    };
+    let bytes = match tokio::time::timeout(
+        Duration::from_millis(context.runtime.limits.options.body_timeout_ms),
+        read,
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return failure_response(Failure::new(
+                "body_timeout",
+                "request body deadline exceeded",
+            ));
+        }
+    };
+    let permit = match tokio::time::timeout(
+        Duration::from_millis(context.runtime.limits.options.queue_timeout_ms),
+        state.engine.runtime.preprocessing.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            return failure_response(Failure::new(
+                "queue_timeout",
+                "preprocessing queue deadline exceeded",
+            ));
+        }
+    };
+    let worker_context = context.clone();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let started = Instant::now();
+        let parsed = serde_json::from_slice::<ChatCompletionRequest>(&bytes);
+        worker_context
+            .runtime
+            .observe("json_parse", started.elapsed());
+        parsed
+    })
+    .await;
+    let request = match parsed {
+        Ok(Ok(request)) => Arc::new(request),
+        Ok(Err(error)) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request body: {error}"),
+                "invalid_request_error",
+                Some("invalid_json"),
+            );
+        }
+        Err(_) => {
+            return failure_response(Failure::new(
+                "preprocessing_error",
+                "JSON preprocessing worker failed",
+            ));
+        }
+    };
+    parts.extensions.insert(ParsedRequest { request, context });
+    next.run(Request::from_parts(parts, Body::empty())).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +246,12 @@ struct ChatCompletionRequest {
     tools: Option<Vec<Value>>,
     #[serde(default)]
     tool_choice: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    constrain_tools: Option<bool>,
     #[serde(default)]
     temperature: Option<f64>,
     #[serde(default)]
@@ -131,6 +341,8 @@ pub async fn run_server(
     listener: tokio::net::TcpListener,
     enable_thinking: bool,
     temperature: f64,
+    model_aliases: Vec<String>,
+    constrain_tools: bool,
 ) -> Result<()> {
     let address = listener
         .local_addr()
@@ -142,17 +354,11 @@ pub async fn run_server(
         enable_thinking,
         temperature,
         created: unix_now(),
+        model_aliases,
+        constrain_tools,
     };
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/v1/models", get(list_models))
-        .route("/v1/chat/completions", post(chat_completions))
-        .layer(axum::extract::DefaultBodyLimit::max(
-            info.max_ctx
-                .saturating_mul(128)
-                .clamp(2 * 1024 * 1024, 256 * 1024 * 1024),
-        ))
-        .with_state(state);
+    let runtime = state.engine.runtime.clone();
+    let app = router(state);
 
     let display_host = if address.is_ipv6() {
         format!("[{}]", address.ip())
@@ -170,11 +376,38 @@ pub async fn run_server(
     eprintln!("  models endpoint: GET http://{display_host}:{actual_port}/v1/models");
     eprintln!("  default temperature: {temperature}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server error")?;
+    let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
+    use std::future::IntoFuture;
+    let mut server = Box::pin(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = signal.await;
+            })
+            .into_future(),
+    );
+    tokio::select! {
+        result = &mut server => { result.context("HTTP server error")?; }
+        _ = shutdown_signal() => {
+            runtime.stopping.store(true, Ordering::Release);
+            let _ = shutdown.send(());
+            match tokio::time::timeout(Duration::from_secs(10), &mut server).await {
+                Ok(result) => result.context("HTTP shutdown error")?,
+                Err(_) => eprintln!("HTTP drain deadline reached; leaving server runtime"),
+            }
+        }
+    }
     Ok(())
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .route_layer(middleware::from_fn_with_state(state.clone(), admit_request))
+        .route("/health", get(health))
+        .route("/ready", get(health))
+        .route("/metrics", get(metrics))
+        .route("/v1/models", get(list_models))
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
@@ -200,59 +433,91 @@ async fn shutdown_signal() {
     eprintln!("\nlmrs shutting down");
 }
 
-async fn health(State(state): State<AppState>) -> Json<Value> {
+async fn health(State(state): State<AppState>) -> Response {
     let info = &state.engine.info;
-    Json(json!({
-        "status": "ok",
-        "version": env!("CARGO_PKG_VERSION"),
-        "backend": info.backend,
-        "device": info.device,
-        "model": info.model_id,
-        "n_ctx": info.max_ctx,
-        "slots": info.slots,
-        "rope": info.rope,
-        "memory": info.memory,
-        "architecture":info.architecture,
-        "default_temperature":state.temperature,
-    }))
+    let ready = state.engine.is_ready();
+    (
+        if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(json!({
+            "status": if ready { "ok" } else { "unavailable" },
+            "version": env!("CARGO_PKG_VERSION"),
+            "backend": info.backend,
+            "device": info.device,
+            "model": info.model_id,
+            "n_ctx": info.max_ctx,
+            "slots": info.slots,
+            "rope": info.rope,
+            "memory": info.memory,
+            "architecture":info.architecture,
+            "default_temperature":state.temperature,
+        "serving":state.engine.runtime.limits,
+        "capabilities":state.engine.tokenizer.protocol().capabilities(),
+        "model_aliases":state.model_aliases,
+        "constrain_tools":state.constrain_tools,
+        })),
+    )
+        .into_response()
+}
+
+async fn metrics(State(state): State<AppState>) -> Json<Value> {
+    let mut snapshot = state.engine.runtime.snapshot();
+    snapshot["ready"] = json!(state.engine.is_ready());
+    snapshot["version"] = json!(env!("CARGO_PKG_VERSION"));
+    Json(snapshot)
 }
 
 async fn list_models(State(state): State<AppState>) -> Json<Value> {
     let info = &state.engine.info;
+    let models = std::iter::once(info.model_id.as_str()).chain(state.model_aliases.iter().map(String::as_str).filter(|alias| *alias != info.model_id))
+        .map(|id| json!({"id":id,"object":"model","created":state.created,"owned_by":"lmrs",
+            "context_length":info.max_ctx,"model_context_length":info.rope.model_context,
+            "loaded_model":info.model_id,"capabilities":state.engine.tokenizer.protocol().capabilities()})).collect::<Vec<_>>();
     Json(json!({
         "object": "list",
-        "data": [{
-            "id": info.model_id,
-            "object": "model",
-            "created": state.created,
-            "owned_by": "lmrs",
-            "context_length": info.max_ctx,
-            "model_context_length": info.rope.model_context,
-        }],
+        "data": models,
     }))
 }
 
 async fn chat_completions(
     State(state): State<AppState>,
-    payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
+    Extension(parsed): Extension<ParsedRequest>,
 ) -> Response {
-    let Json(req) = match payload {
-        Ok(p) => p,
-        Err(err) => {
-            let status = if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return error_response(
-                status,
-                format!("invalid request body: {err}"),
-                "invalid_request_error",
-                Some("invalid_json"),
-            );
-        }
-    };
+    let req = parsed.request;
+    let context = parsed.context;
     let info = state.engine.info.clone();
+    if req
+        .model
+        .as_ref()
+        .is_some_and(|name| name != &info.model_id && !state.model_aliases.contains(name))
+    {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "requested model is not loaded or configured as an alias",
+            "invalid_request_error",
+            Some("model_not_found"),
+        );
+    }
+    if req
+        .top_p
+        .is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 1.0)
+        || req
+            .top_k
+            .is_some_and(|v| v > state.engine.tokenizer.vocab_size())
+        || req
+            .repetition_penalty
+            .is_some_and(|v| !v.is_finite() || !(0.01..=100.0).contains(&v))
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "top_p must be in (0,1], top_k in [0,vocabulary size], repetition_penalty in [0.01,100]",
+            "invalid_request_error",
+            Some("invalid_sampling_parameters"),
+        );
+    }
     let temperature = req.temperature.unwrap_or(state.temperature);
     if !crate::sampler::valid_temperature(temperature) {
         return error_response(
@@ -290,6 +555,7 @@ async fn chat_completions(
         );
     }
 
+    let protocol = state.engine.tokenizer.protocol();
     let enable_thinking = req
         .enable_thinking
         .or_else(|| {
@@ -297,75 +563,236 @@ async fn chat_completions(
                 .as_ref()
                 .and_then(|k| k.enable_thinking)
         })
-        .unwrap_or(state.enable_thinking);
+        .unwrap_or(state.enable_thinking)
+        && protocol.supports_thinking();
 
-    let tool_choice_is_none = req
-        .tool_choice
-        .as_ref()
-        .and_then(|v| v.as_str())
-        .map(|s| s == "none")
-        .unwrap_or(false);
+    let tool_choice = match ToolChoice::parse(req.tool_choice.as_ref()) {
+        Ok(choice) => choice,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                error.to_string(),
+                "invalid_request_error",
+                Some("invalid_tool_choice"),
+            );
+        }
+    };
+    let tool_choice_is_none = tool_choice == ToolChoice::None;
     let tools = if tool_choice_is_none {
         None
     } else {
         req.tools.as_deref().filter(|t| !t.is_empty())
     };
 
+    let tool_schemas = match constraints::validate_tools(req.tools.as_deref().unwrap_or_default()) {
+        Ok(tools) => tools,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                error.to_string(),
+                "invalid_request_error",
+                Some("invalid_tools"),
+            );
+        }
+    };
+    if tool_choice.required() && (tools.is_none() || !protocol.supports_tools()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "tool_choice requires advertised tools supported by this model",
+            "invalid_request_error",
+            Some("invalid_tool_choice"),
+        );
+    }
+    if let ToolChoice::Named(name) = &tool_choice {
+        if !tool_schemas.iter().any(|tool| &tool.name == name) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "forced tool is not in the advertised tool registry",
+                "invalid_request_error",
+                Some("invalid_tool_choice"),
+            );
+        }
+    }
+    let response_schema = match constraints::response_schema(req.response_format.as_ref()) {
+        Ok(schema) => schema,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                error.to_string(),
+                "invalid_request_error",
+                Some("invalid_response_format"),
+            );
+        }
+    };
+    if response_schema.is_some() && tools.is_some() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "response_format with tools requires tool_choice=none; request tool calls and structured final output on separate turns",
+            "invalid_request_error",
+            Some("incompatible_output_constraints"),
+        );
+    }
+    let constrained_tools = tools.is_some()
+        && (req.constrain_tools.unwrap_or(state.constrain_tools)
+            || tool_schemas.iter().any(|tool| tool.strict)
+            || tool_choice.required()
+            || req.parallel_tool_calls == Some(false));
+    let grammar = if let Some(schema) = &response_schema {
+        constraints::json_grammar(protocol, enable_thinking, schema)
+            .map(|grammar| Some((grammar, true)))
+    } else if constrained_tools {
+        constraints::tool_grammar(
+            protocol,
+            enable_thinking,
+            &tool_schemas,
+            &tool_choice,
+            req.parallel_tool_calls.unwrap_or(true),
+        )
+        .map(|grammar| Some((grammar, false)))
+    } else {
+        Ok(None)
+    };
+    let grammar = match grammar {
+        Ok(grammar) => grammar,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                error.to_string(),
+                "invalid_request_error",
+                Some("invalid_constraint"),
+            );
+        }
+    };
+    if grammar.is_some()
+        && req
+            .stop
+            .clone()
+            .map(StopField::into_vec)
+            .is_some_and(|stops| stops.iter().any(|stop| !stop.is_empty()))
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "stop strings are incompatible with constrained output; use max_tokens for a generation limit",
+            "invalid_request_error",
+            Some("incompatible_output_constraints"),
+        );
+    }
+
     if req.messages.iter().any(|m|matches!(&m.content,Some(chat::MessageContent::Parts(parts)) if parts.iter().any(|p|p.kind!="text" && !p.kind.is_empty()))) {
         return error_response(StatusCode::BAD_REQUEST,"this engine currently accepts text content only","invalid_request_error",Some("unsupported_content_type"));
     }
-    let hybrid = matches!(info.architecture.as_str(), "qwen35" | "qwen35moe");
-    let (prompt, turn_prefix_bytes) = if let Some(format) = state.engine.tokenizer.mistral_format()
+    let permit = match tokio::time::timeout(
+        Duration::from_millis(context.runtime.limits.options.queue_timeout_ms),
+        context.runtime.preprocessing.clone().acquire_owned(),
+    )
+    .await
     {
-        match crate::mistral::render(format, &req.messages, tools) {
-            Ok(text) => (text, None),
-            Err(error) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    error.to_string(),
-                    "invalid_request_error",
-                    Some("invalid_messages"),
-                );
-            }
+        Ok(Ok(permit)) => permit,
+        _ => {
+            return failure_response(Failure::new(
+                "queue_timeout",
+                "tokenization queue deadline exceeded",
+            ));
         }
-    } else if hybrid {
-        let preserve = req
-            .chat_template_kwargs
-            .as_ref()
-            .and_then(|k| k.preserve_thinking)
-            .unwrap_or(false)
-            && info.architecture == "qwen35moe";
-        match chat::render_qwen35(&req.messages, tools, enable_thinking, preserve) {
-            Ok(prompt) => (prompt.text, Some(prompt.turn_prefix_bytes)),
-            Err(error) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    error.to_string(),
-                    "invalid_request_error",
-                    Some("invalid_messages"),
-                );
-            }
-        }
-    } else {
-        (
-            chat::render_prompt(&req.messages, tools, enable_thinking),
-            None,
-        )
     };
-    let prompt_tokens = state.engine.tokenizer.encode(&prompt);
-    let turn_checkpoint = turn_prefix_bytes
-        .map(|end| {
-            // BPE can merge across a text boundary: retain only verified common tokens.
-            state
-                .engine
-                .tokenizer
-                .encode(&prompt[..end])
-                .iter()
-                .zip(&prompt_tokens)
-                .take_while(|(a, b)| a == b)
-                .count()
+    let worker_request = req.clone();
+    let worker_context = context.clone();
+    let tokenizer = state.engine.tokenizer.clone();
+    let guidance = state.engine.constraints.clone();
+    let encoded =
+        tokio::task::spawn_blocking(move || -> std::result::Result<_, (&'static str, String)> {
+            let _permit = permit;
+            let started = Instant::now();
+            let req = worker_request;
+            let tools = if tool_choice_is_none {
+                None
+            } else {
+                req.tools.as_deref().filter(|t| !t.is_empty())
+            };
+            let options = ChatOptions {
+                thinking: enable_thinking,
+                preserve_thinking: req
+                    .chat_template_kwargs
+                    .as_ref()
+                    .and_then(|k| k.preserve_thinking)
+                    .unwrap_or(false),
+                response_schema: response_schema.as_ref(),
+            };
+            let prompt = protocol
+                .render(&req.messages, tools, options)
+                .map_err(|e| ("invalid_messages", e.to_string()))?;
+            if prompt.text.len()
+                > worker_context
+                    .runtime
+                    .limits
+                    .request_byte_limit
+                    .saturating_mul(4)
+            {
+                return Err((
+                    "invalid_messages",
+                    "rendered prompt byte limit exceeded".into(),
+                ));
+            }
+            let tokens = tokenizer.encode(&prompt.text);
+            let checkpoint = prompt
+                .turn_prefix_bytes
+                .map(|end| {
+                    tokenizer
+                        .encode(&prompt.text[..end])
+                        .iter()
+                        .zip(&tokens)
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                })
+                .filter(|&position| position > 0 && position < tokens.len());
+            worker_context
+                .runtime
+                .observe("prompt_preprocessing", started.elapsed());
+            let constraint = if let Some((grammar, json_output)) = grammar {
+                let started = Instant::now();
+                let mut constraint = guidance
+                    .compile(&tokenizer, grammar, json_output)
+                    .map_err(|e| ("invalid_constraint", e.to_string()))?;
+                if let Some(schema) = &response_schema {
+                    constraint
+                        .validate_json(schema)
+                        .map_err(|e| ("invalid_constraint", e.to_string()))?;
+                } else {
+                    constraint
+                        .validate_tools(
+                            &tool_schemas,
+                            &tool_choice,
+                            req.parallel_tool_calls.unwrap_or(true),
+                        )
+                        .map_err(|e| ("invalid_constraint", e.to_string()))?;
+                }
+                worker_context
+                    .runtime
+                    .observe("constraint_compile", started.elapsed());
+                Some(constraint)
+            } else {
+                None
+            };
+            Ok((tokens, checkpoint, constraint))
         })
-        .filter(|&position| position > 0 && position < prompt_tokens.len());
+        .await;
+    let (prompt_tokens, turn_checkpoint, constraint) = match encoded {
+        Ok(Ok(result)) => result,
+        Ok(Err((code, error))) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                error,
+                "invalid_request_error",
+                Some(code),
+            );
+        }
+        Err(_) => {
+            return failure_response(Failure::new(
+                "preprocessing_error",
+                "tokenization worker failed",
+            ));
+        }
+    };
     if prompt_tokens.is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -402,7 +829,7 @@ async fn chat_completions(
         temperature: temperature as f32,
         top_p: req.top_p.unwrap_or(1.0),
         top_k: req.top_k.unwrap_or(0),
-        repetition_penalty: req.repetition_penalty.unwrap_or(1.0).max(0.01),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
         seed: req.seed.map(|s| s as u64),
     };
 
@@ -413,7 +840,7 @@ async fn chat_completions(
         .map(|o| o.include_usage)
         .unwrap_or(false);
     let response_model = req.model.clone().unwrap_or_else(|| info.model_id.clone());
-    let id = completion_id();
+    let id = context.id.clone();
     let created = unix_now();
     let prompt_len = prompt_tokens.len();
 
@@ -433,9 +860,15 @@ async fn chat_completions(
         turn_checkpoint,
     );
 
-    let (events_tx, events_rx) = unbounded_channel::<StreamEvent>();
+    if context.expired() {
+        return failure_response(Failure::new(
+            "request_timeout",
+            "request deadline exceeded during preprocessing",
+        ));
+    }
+    let (events_tx, events_rx) = serving::event_channel(context);
     let gen_req = GenerationRequest {
-        initial_reasoning: hybrid && enable_thinking,
+        initial_reasoning: protocol.starts_in_reasoning(enable_thinking),
         tool_schemas: tools.unwrap_or_default().to_vec(),
         prior_tool_call_ids: req
             .messages
@@ -456,15 +889,10 @@ async fn chat_completions(
         sampling,
         stop,
         events: events_tx,
+        constraint,
     };
     if let Err(err) = state.engine.submit(gen_req).await {
-        let _ = err;
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "inference engine is not accepting requests",
-            "server_error",
-            Some("engine_unavailable"),
-        );
+        return failure_response(err);
     }
 
     if stream_flag {
@@ -495,7 +923,7 @@ async fn chat_completions(
 }
 
 async fn collect_and_respond(
-    mut rx: UnboundedReceiver<StreamEvent>,
+    mut rx: EventReceiver,
     id: String,
     model: String,
     created: u64,
@@ -549,12 +977,7 @@ async fn collect_and_respond(
                 break;
             }
             StreamEvent::Error(msg) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    msg,
-                    "server_error",
-                    Some("inference_error"),
-                );
+                return failure_response(msg);
             }
         }
     }
@@ -636,6 +1059,444 @@ fn sse_data(value: &Value) -> Bytes {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn buffered_json_response_keeps_admission_until_drain_or_disconnect() {
+        let runtime = serving::Runtime::new(
+            serving::ServingOptions {
+                max_requests: Some(1),
+                ..Default::default()
+            },
+            128,
+            1,
+        )
+        .unwrap();
+        let context = runtime.admit("buffered".into()).unwrap();
+        assert!(context.reserve_input(64));
+        context.finish("completed");
+        let response = Response::new(Body::from(vec![b'x'; 128 * 1024]));
+        let mut output = hold_response(response, context)
+            .into_body()
+            .into_data_stream();
+        assert!(runtime.admit("too-early".into()).is_err());
+        assert_eq!(output.next().await.unwrap().unwrap().len(), 16 * 1024);
+        assert!(runtime.admit("still-buffered".into()).is_err());
+        drop(output);
+        assert_eq!(runtime.snapshot()["inflight_requests"], 0);
+        assert_eq!(runtime.snapshot()["reserved_input_bytes"], 0);
+        assert!(runtime.admit("next".into()).is_ok());
+    }
+
+    struct TestServer {
+        base: String,
+        engine: Arc<EngineHandle>,
+        stop: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestServer {
+        async fn start(options: serving::ServingOptions) -> Self {
+            let path = crate::test_fixture::tool_feedback_model(
+                "probe",
+                "{\"query\":\"example\"}",
+                "RECOVERED",
+                false,
+            );
+            let model = crate::model::Model::open(&path, 2048).unwrap();
+            let engine = Arc::new(
+                crate::engine::spawn_engine_with_options(model, "fixture".into(), 1, 4, options)
+                    .unwrap(),
+            );
+            let state = AppState {
+                engine: engine.clone(),
+                model_aliases: vec!["fixture-alias".into()],
+                constrain_tools: false,
+                enable_thinking: false,
+                temperature: 0.0,
+                created: 0,
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (stop, done) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, router(state))
+                    .with_graceful_shutdown(async {
+                        let _ = done.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+            Self {
+                base,
+                engine,
+                stop,
+                task,
+            }
+        }
+        async fn stop(self) {
+            self.engine.runtime.stopping.store(true, Ordering::Release);
+            let _ = self.stop.send(());
+            tokio::time::timeout(Duration::from_secs(5), self.task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    fn basic_request() -> Value {
+        json!({"messages":[{"role":"user","content":"Hi"}],"max_tokens":32})
+    }
+
+    async fn test_post(server: &TestServer, body: &Value) -> reqwest::Response {
+        reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", server.base))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn api_validates_model_aliases_sampling_and_tool_policies() {
+        let server = TestServer::start(serving::ServingOptions::default()).await;
+        for (field, value, status, code) in [
+            (
+                "model",
+                json!("wrong-model"),
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+            ),
+            (
+                "top_p",
+                json!(0),
+                StatusCode::BAD_REQUEST,
+                "invalid_sampling_parameters",
+            ),
+            (
+                "top_p",
+                json!(1.1),
+                StatusCode::BAD_REQUEST,
+                "invalid_sampling_parameters",
+            ),
+            (
+                "top_k",
+                json!(usize::MAX),
+                StatusCode::BAD_REQUEST,
+                "invalid_sampling_parameters",
+            ),
+            (
+                "repetition_penalty",
+                json!(-1),
+                StatusCode::BAD_REQUEST,
+                "invalid_sampling_parameters",
+            ),
+            (
+                "tool_choice",
+                json!("invalid"),
+                StatusCode::BAD_REQUEST,
+                "invalid_tool_choice",
+            ),
+            (
+                "tool_choice",
+                json!("required"),
+                StatusCode::BAD_REQUEST,
+                "invalid_tool_choice",
+            ),
+            (
+                "response_format",
+                json!({"type":"unknown"}),
+                StatusCode::BAD_REQUEST,
+                "invalid_response_format",
+            ),
+        ] {
+            let mut body = basic_request();
+            body[field] = value;
+            let response = test_post(&server, &body).await;
+            assert_eq!(response.status(), status);
+            let error: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+            assert_eq!(error["error"]["code"], code);
+        }
+        let mut body = basic_request();
+        body["model"] = json!("fixture-alias");
+        let response = test_post(&server, &body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(answer["model"], "fixture-alias");
+        let status = server.engine.runtime.snapshot();
+        assert_eq!(status["completed_requests"], 1);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn constrained_json_is_generated_by_the_engine_and_streams_as_content() {
+        let server = TestServer::start(serving::ServingOptions::default()).await;
+        for streaming in [false, true] {
+            let mut body = basic_request();
+            body["max_tokens"] = json!(128);
+            body["stream"] = json!(streaming);
+            let expected = json!({"ok":true,"text":"</tool_call>[TOOL_CALLS]"});
+            body["response_format"] = json!({"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"const":expected}}});
+            let response = test_post(&server, &body).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{}",
+                response.text().await.unwrap()
+            );
+            let response = response.text().await.unwrap();
+            let content = if streaming {
+                let chunks = response
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|line| *line != "[DONE]")
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>();
+                assert!(!chunks.iter().any(|c| c.get("error").is_some()
+                    || c["choices"][0]["delta"].get("tool_calls").is_some()));
+                assert!(
+                    chunks
+                        .iter()
+                        .any(|c| c["choices"][0]["finish_reason"] == "stop")
+                );
+                chunks
+                    .iter()
+                    .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+                    .collect::<String>()
+            } else {
+                let answer: Value = serde_json::from_str(&response).unwrap();
+                assert_eq!(answer["choices"][0]["finish_reason"], "stop");
+                answer["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            };
+            assert_eq!(serde_json::from_str::<Value>(&content).unwrap(), expected);
+        }
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn required_and_forced_tools_use_native_calls_and_reject_unknown_names() {
+        let server = TestServer::start(serving::ServingOptions::default()).await;
+        let mut body = basic_request();
+        body["tools"] = json!([{"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"query":{"const":"example"}},"required":["query"],"additionalProperties":false}}}]);
+        for choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"probe"}}),
+        ] {
+            body["tool_choice"] = choice;
+            let response = test_post(&server, &body).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{}",
+                response.text().await.unwrap()
+            );
+            let answer: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+            assert_eq!(answer["choices"][0]["finish_reason"], "tool_calls");
+            assert_eq!(
+                answer["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+                "probe"
+            );
+        }
+        body["tool_choice"] = json!({"type":"function","function":{"name":"missing"}});
+        assert_eq!(
+            test_post(&server, &body).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        body["tool_choice"] = json!("required");
+        body["stop"] = json!("}");
+        assert_eq!(
+            test_post(&server, &body).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn http_admission_precedes_parsing_and_recovers_after_overload() {
+        let server = TestServer::start(serving::ServingOptions {
+            max_requests: Some(1),
+            max_request_bytes: Some(1024),
+            ..Default::default()
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/v1/chat/completions", server.base);
+        let held = server.engine.runtime.admit("held".into()).unwrap();
+        let response = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body("not JSON")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        drop(held);
+        let response = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body("not JSON")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body("x".repeat(1025))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let response = client
+            .post(&url)
+            .header("content-type", "Application/JSON; charset=utf-8")
+            .body(basic_request().to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        let metrics: Value = serde_json::from_str(
+            &client
+                .get(format!("{}/metrics", server.base))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metrics["ready"], true);
+        assert_eq!(metrics["completed_requests"], 1);
+        assert!(
+            metrics["timings"]["prompt_preprocessing"]["count"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+        server
+            .engine
+            .runtime
+            .stopping
+            .store(true, Ordering::Release);
+        assert_eq!(
+            client
+                .get(format!("{}/ready", server.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn http_input_and_token_budgets_reject_without_stalling_health() {
+        for tokens in [false, true] {
+            let options = if tokens {
+                serving::ServingOptions {
+                    max_prompt_tokens: Some(1),
+                    ..Default::default()
+                }
+            } else {
+                serving::ServingOptions {
+                    max_input_bytes: 1,
+                    ..Default::default()
+                }
+            };
+            let server = TestServer::start(options).await;
+            let client = reqwest::Client::new();
+            let response = client
+                .post(format!("{}/v1/chat/completions", server.base))
+                .header("content-type", "application/json")
+                .body(basic_request().to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+            assert_eq!(body["error"]["code"], "server_overloaded");
+            assert_eq!(
+                client
+                    .get(format!("{}/health", server.base))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                server.engine.runtime.snapshot()["reserved_prompt_tokens"],
+                0
+            );
+            server.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn http_body_deadline_covers_clients_that_never_finish_uploading() {
+        let server = TestServer::start(serving::ServingOptions {
+            body_timeout_ms: 20,
+            ..Default::default()
+        })
+        .await;
+        let pending = stream::pending::<std::result::Result<Bytes, std::io::Error>>();
+        let response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", server.base))
+            .header("content-type", "application/json")
+            .body(reqwest::Body::wrap_stream(pending))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "body_timeout");
+        assert_eq!(server.engine.runtime.snapshot()["inflight_requests"], 0);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn http_and_sse_report_output_limits_without_success_finish() {
+        let server = TestServer::start(serving::ServingOptions {
+            max_output_bytes: 1,
+            ..Default::default()
+        })
+        .await;
+        let client = reqwest::Client::new();
+        for streaming in [false, true] {
+            let mut request = basic_request();
+            request["stream"] = json!(streaming);
+            let response = client
+                .post(format!("{}/v1/chat/completions", server.base))
+                .header("content-type", "application/json")
+                .body(request.to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if streaming {
+                    StatusCode::OK
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            );
+            let text = response.text().await.unwrap();
+            assert!(text.contains("output_limit"));
+            assert!(!text.contains("\"finish_reason\":\"stop\""));
+            if streaming {
+                assert!(text.ends_with("data: [DONE]\n\n"));
+            }
+        }
+        server.stop().await;
+    }
+
     fn parse_frame(frame: &Bytes) -> Value {
         let text = std::str::from_utf8(frame).unwrap();
         serde_json::from_str(text.strip_prefix("data: ").unwrap().trim()).unwrap()
@@ -643,7 +1504,7 @@ mod tests {
 
     #[tokio::test]
     async fn sse_keep_alive_preserves_completion_usage_and_done() {
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = serving::test_channel();
         let mut sse = SseState::new(rx, "test".into(), "model".into(), 0, true);
         let wait = Duration::from_millis(1);
         let role = parse_frame(&sse.next_bytes(wait).await.unwrap());
@@ -674,12 +1535,12 @@ mod tests {
 
     #[tokio::test]
     async fn sse_disconnect_cancels_and_engine_failure_terminates() {
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = serving::test_channel();
         let sse = SseState::new(rx, "test".into(), "model".into(), 0, false);
         drop(sse);
         assert!(tx.is_closed());
 
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = serving::test_channel();
         let mut sse = SseState::new(rx, "test".into(), "model".into(), 0, false);
         drop(tx);
         let wait = Duration::from_millis(1);
@@ -692,7 +1553,7 @@ mod tests {
 }
 
 struct SseState {
-    rx: UnboundedReceiver<StreamEvent>,
+    rx: EventReceiver,
     id: String,
     model: String,
     created: u64,
@@ -713,7 +1574,9 @@ impl SseState {
             match tokio::time::timeout(keep_alive, self.rx.recv()).await {
                 Ok(Some(ev)) => self.handle(ev),
                 Ok(None) => self.handle(StreamEvent::Error(
-                    "inference engine stopped before completion".to_string(),
+                    "inference engine stopped before completion"
+                        .to_string()
+                        .into(),
                 )),
                 // SSE comments keep the connection alive during long prefill
                 // and queue waits without emitting fake model content.
@@ -723,7 +1586,7 @@ impl SseState {
     }
 
     fn new(
-        rx: UnboundedReceiver<StreamEvent>,
+        rx: EventReceiver,
         id: String,
         model: String,
         created: u64,
@@ -838,10 +1701,10 @@ impl SseState {
             StreamEvent::Error(msg) => {
                 let err = json!({
                     "error": {
-                        "message": msg,
+                        "message": msg.message,
                         "type": "server_error",
                         "param": null,
-                        "code": "inference_error",
+                        "code": msg.code,
                     }
                 });
                 self.pending.push_back(sse_data(&err));

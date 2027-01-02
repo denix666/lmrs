@@ -10,7 +10,7 @@ pub struct Tokenizer {
     qwen35: bool,
     tekken: bool,
     sentencepiece: Option<crate::sentencepiece::SentencePiece>,
-    mistral_format: Option<crate::mistral::Format>,
+    protocol: crate::protocol::Protocol,
     direct_tokens: HashMap<Vec<u8>, u32>,
     token_bytes: Vec<Vec<u8>>,
     token_type: Vec<i32>,
@@ -172,6 +172,7 @@ impl Tokenizer {
         }
 
         let mistral_format = crate::mistral::Format::from_gguf(g, &token_to_id)?;
+        let protocol = crate::protocol::Protocol::from_architecture(g.arch(), mistral_format)?;
         let direct_tokens = if tekken {
             token_bytes
                 .iter()
@@ -186,7 +187,7 @@ impl Tokenizer {
             qwen35: g.get_str("tokenizer.ggml.pre") == Some("qwen35"),
             tekken,
             sentencepiece,
-            mistral_format,
+            protocol,
             direct_tokens,
             token_bytes,
             token_type,
@@ -203,8 +204,12 @@ impl Tokenizer {
     pub fn eos_ids(&self) -> &[u32] {
         &self.eos_ids
     }
+    #[cfg(test)]
     pub fn mistral_format(&self) -> Option<crate::mistral::Format> {
-        self.mistral_format
+        self.protocol.mistral_format()
+    }
+    pub fn protocol(&self) -> crate::protocol::Protocol {
+        self.protocol
     }
     pub fn bos_id(&self) -> Option<u32> {
         self.bos_id

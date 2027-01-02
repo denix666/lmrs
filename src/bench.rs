@@ -18,10 +18,7 @@ pub fn init_threads(threads: usize) {
 }
 
 /// Tokenize a simple chat prompt for benchmarking.
-fn bench_prompt_text(
-    target_tokens: usize,
-    mistral: Option<crate::mistral::Format>,
-) -> Result<String> {
+fn bench_prompt_text(target_tokens: usize, protocol: crate::protocol::Protocol) -> Result<String> {
     let base = "The quick brown fox jumps over the lazy dog. ";
     let mut user = String::from("Please answer briefly and accurately. ");
     let mut words = user.split_whitespace().count();
@@ -30,14 +27,10 @@ fn bench_prompt_text(
         user.push_str(base);
         words += step;
     }
-    if let Some(format) = mistral {
-        let message = serde_json::from_value(serde_json::json!({"role":"user", "content":user}))?;
-        crate::mistral::render(format, &[message], None)
-    } else {
-        Ok(format!(
-            "<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        ))
-    }
+    let message = serde_json::from_value(serde_json::json!({"role":"user", "content":user}))?;
+    Ok(protocol
+        .render(&[message], None, crate::protocol::ChatOptions::default())?
+        .text)
 }
 
 pub struct BenchResult {
@@ -91,7 +84,7 @@ pub fn run_profile(
     }
     let t_load = Instant::now();
     let mut model = Model::open(model_path, 64)?;
-    let prompt_text = bench_prompt_text(prompt_tokens, model.tok.mistral_format())?;
+    let prompt_text = bench_prompt_text(prompt_tokens, model.tok.protocol())?;
     let tokens = model.tok.encode(&prompt_text);
     let needed = tokens
         .len()

@@ -82,15 +82,19 @@ See [CUDA](cuda.md), [multi-GPU execution](multi-gpu.md), and
 | `placement.rs` | Per-device layer/row/expert placement with checked memory budgets. |
 | `chat.rs` | ChatML template rendering (matching Qwen3 Jinja JSON escaping), message/tool conversion. |
 | `parser.rs` | Incremental output parser: think/tool tags split across tokens, stop gate, UTF-8 byte decoder. |
+| `protocol.rs` | Shared family-specific prompt, history, reasoning and parser contracts. |
+| `constraints.rs` / `schema.rs` | Vocabulary-aware grammar masks and independent offline JSON Schema validation. |
 | `sampler.rs` | Temperature, top-k, top-p, repetition penalty, seeded RNG. |
 | `engine.rs` | Scheduler thread: request queue, per-slot prefix reuse, chunked prefill, batched decode, cancellation. |
 | `startup.rs` | Hardware-aware first-run selection, CLI/config merging, model download and persistent server startup. |
 | `optimize.rs` | Fresh hardware-profile search, isolated benchmark workers, verified recommendations and the `--optimize` wizard. |
 | `calibration.rs` | Bounded temperature trials, deterministic control checks, native tool validation and reliability-based selection. |
+| `quality.rs` | Versioned task profiles, held-out/custom multi-turn scenarios and artifact/suite fingerprints. |
 | `config.rs` | Persistent settings, raw snapshots, writer locking, atomic replacement and timestamped optimization backups. |
 | `backend.rs` | Persistent compute-device selection and CUDA discovery interface. |
 | `cuda.rs` / `cuda_kernels.ptx` / `cuda_hybrid.ptx` / `cuda_quant*.ptx` | FP16/native-quant GPU inference, hybrid kernels, multi-device execution, transfers and cuBLAS integration. |
 | `server.rs` | Axum HTTP/SSE layer, OpenAI request/response mapping, streaming. |
+| `serving.rs` | Admission leases, bounded output channels, deadlines, cancellation and fixed-size timing diagnostics. |
 | `catalog.rs` / `download.rs` | Embedded model catalog, fit estimates, Hugging Face streaming download. |
 | `bench.rs` | Direct engine and optimizer benchmarks for prefill/decode, with configured slot allocation. |
 | `hardware.rs` | CPU topology, RAM/GPU detection, cgroup v2 memory limits and measured memory bandwidth. |

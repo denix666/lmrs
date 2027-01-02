@@ -58,7 +58,7 @@ pub fn tensor_nbytes(ty: u32, nelems: u64) -> Option<u64> {
     if nelems % be != 0 {
         return None;
     }
-    Some(nelems / be * bb as u64)
+    (nelems / be).checked_mul(bb as u64)
 }
 
 #[inline]

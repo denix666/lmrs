@@ -34,6 +34,9 @@ slots = 2
 threads = 0          # 0 = auto (all logical CPUs)
 enable_thinking = false
 temperature = 1.0    # API default; --optimize calibrates this value
+quality_profile = "balanced"
+constrain_tools = false
+model_aliases = []
 rope_scaling = "auto"
 kv_cache_type = "auto" # CPU: f32, CUDA: f16
 gpu_weight_type = "auto"
@@ -59,6 +62,13 @@ Existing configurations without this field keep the previous default of 1.0.
 model/profile. See [temperature calibration](temperature.md). `--temperature`
 is a server option and conflicts with `--optimize`; performance benchmarks keep
 their deterministic greedy decoding.
+
+## Serving limits
+
+The optional `[serving]` table controls request admission, aggregate input/token
+budgets, preprocessing concurrency, response buffering and deadlines. Defaults
+apply to existing configurations. Runtime limits are reported by `/health` and
+`/metrics`; see [serving reliability](serving.md) for all settings and error codes.
 
 ## Context capacity
 

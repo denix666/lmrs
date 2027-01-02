@@ -1,5 +1,5 @@
 use crate::quant;
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use memmap2::Mmap;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -117,7 +117,7 @@ pub struct TensorInfo {
     pub ty: u32,
     /// Byte offset in the file (data_offset + offset).
     pub file_offset: usize,
-    /// Size in bytes on disk (0 if the quant type is unknown).
+    /// Validated size in bytes on disk.
     pub byte_len: usize,
 }
 
@@ -138,11 +138,18 @@ pub struct Gguf {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    remaining_values: usize,
+    remaining_string_bytes: usize,
 }
 
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            remaining_values: 8_000_000,
+            remaining_string_bytes: 256 * 1024 * 1024,
+        }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
@@ -190,13 +197,24 @@ impl<'a> Reader<'a> {
         Ok(f64::from_bits(self.u64()?))
     }
     fn string(&mut self) -> Result<String> {
-        let len = self.u64()? as usize;
+        let len = usize::try_from(self.u64()?).context("GGUF string length overflow")?;
+        ensure!(len <= 8 * 1024 * 1024, "GGUF string exceeds 8 MiB");
+        self.remaining_string_bytes = self
+            .remaining_string_bytes
+            .checked_sub(len)
+            .context("GGUF aggregate string byte budget exceeded")?;
         let bytes = self.take(len)?;
-        Ok(String::from_utf8_lossy(bytes).into_owned())
+        Ok(std::str::from_utf8(bytes)
+            .context("GGUF string is not UTF-8")?
+            .to_owned())
     }
 }
 
 fn read_value(r: &mut Reader, ty: u32, depth: usize) -> Result<MetaValue> {
+    r.remaining_values = r
+        .remaining_values
+        .checked_sub(1)
+        .context("GGUF metadata value budget exceeded")?;
     if depth > 4 {
         bail!("GGUF metadata nesting too deep");
     }
@@ -208,14 +226,25 @@ fn read_value(r: &mut Reader, ty: u32, depth: usize) -> Result<MetaValue> {
         4 => MetaValue::U32(r.u32()?),
         5 => MetaValue::I32(r.i32()?),
         6 => MetaValue::F32(r.f32()?),
-        7 => MetaValue::Bool(r.u8()? != 0),
+        7 => {
+            let value = r.u8()?;
+            ensure!(value <= 1, "invalid GGUF boolean");
+            MetaValue::Bool(value != 0)
+        }
         8 => MetaValue::String(r.string()?),
         9 => {
             let elem_ty = r.u32()?;
-            let count = r.u64()? as usize;
+            ensure!(
+                elem_ty <= 12,
+                "unsupported GGUF array element type {elem_ty}"
+            );
+            let count = usize::try_from(r.u64()?).context("GGUF array length overflow")?;
             // Guard against corrupted metadata that would allocate gigabytes.
-            ensure!(count <= 200_000_000, "GGUF array too large: {count}");
-            let mut items = Vec::with_capacity(count.min(1_000_000));
+            ensure!(
+                count <= r.remaining_values && count <= r.data.len() - r.pos,
+                "GGUF array too large: {count}"
+            );
+            let mut items = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 items.push(read_value(r, elem_ty, depth + 1)?);
             }
@@ -246,8 +275,8 @@ impl Gguf {
             version == 2 || version == 3,
             "unsupported GGUF version {version} (only v2/v3 are supported)"
         );
-        let tensor_count = r.u64()? as usize;
-        let kv_count = r.u64()? as usize;
+        let tensor_count = usize::try_from(r.u64()?).context("GGUF tensor count overflow")?;
+        let kv_count = usize::try_from(r.u64()?).context("GGUF metadata count overflow")?;
         ensure!(tensor_count <= 1_000_000, "unreasonable tensor count");
         ensure!(kv_count <= 1_000_000, "unreasonable metadata count");
 
@@ -256,31 +285,46 @@ impl Gguf {
             let key = r.string()?;
             let ty = r.u32()?;
             let value = read_value(&mut r, ty, 0)?;
+            ensure!(
+                !metadata.contains_key(&key),
+                "duplicate GGUF metadata key {key:?}"
+            );
             metadata.insert(key, value);
         }
 
-        let alignment = metadata
-            .get("general.alignment")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .filter(|&v| v > 0 && v.is_power_of_two())
-            .unwrap_or(32);
+        let alignment = match metadata.get("general.alignment") {
+            Some(value) => usize::try_from(value.as_u64().context("invalid GGUF alignment")?)
+                .context("GGUF alignment overflow")?,
+            None => 32,
+        };
+        ensure!(
+            alignment.is_power_of_two(),
+            "GGUF alignment must be a positive power of two"
+        );
 
-        let mut raw_tensors = Vec::with_capacity(tensor_count);
+        let mut raw_tensors = Vec::with_capacity(tensor_count.min(4096));
         for _ in 0..tensor_count {
             let name = r.string()?;
             let n_dims = r.u32()? as usize;
-            ensure!(n_dims <= 8, "tensor {name} has too many dimensions");
+            ensure!(
+                (1..=8).contains(&n_dims),
+                "tensor {name} has invalid dimension count {n_dims}"
+            );
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
-                dims.push(r.u64()?);
+                let dim = r.u64()?;
+                ensure!(
+                    dim > 0 && usize::try_from(dim).is_ok(),
+                    "tensor {name} has invalid dimension {dim}"
+                );
+                dims.push(dim);
             }
             let ty = r.u32()?;
             let offset = r.u64()?;
             raw_tensors.push((name, dims, ty, offset));
         }
 
-        let data_offset = align_up(r.pos, alignment);
+        let data_offset = align_up(r.pos, alignment)?;
         ensure!(
             data_offset <= mmap.len(),
             "GGUF tensor data starts past end of file"
@@ -289,12 +333,33 @@ impl Gguf {
         let mut tensors = Vec::with_capacity(tensor_count);
         let mut index = HashMap::with_capacity(tensor_count);
         for (name, dims, ty, offset) in raw_tensors {
-            let n_elements: u64 = dims.iter().copied().product();
-            let byte_len = quant::tensor_nbytes(ty, n_elements).unwrap_or(0) as usize;
+            let (block, _) = quant::block_info(ty)
+                .with_context(|| format!("tensor {name} uses unsupported GGML type {ty}"))?;
+            ensure!(
+                dims[0] % block as u64 == 0,
+                "tensor {name} row is not divisible by its quantization block"
+            );
+            let n_elements = dims
+                .iter()
+                .try_fold(1u64, |n, &dim| n.checked_mul(dim))
+                .with_context(|| format!("tensor {name} dimension product overflow"))?;
+            let byte_len = usize::try_from(
+                quant::tensor_nbytes(ty, n_elements)
+                    .with_context(|| format!("tensor {name} byte size overflow"))?,
+            )
+            .context("tensor size exceeds address space")?;
+            let offset = usize::try_from(offset).context("tensor offset exceeds address space")?;
+            ensure!(
+                offset % alignment == 0,
+                "tensor {name} offset is not aligned"
+            );
             let file_offset = data_offset
-                .checked_add(offset as usize)
+                .checked_add(offset)
                 .ok_or_else(|| anyhow!("tensor {name} offset overflow"))?;
-            if byte_len > 0 && file_offset + byte_len > mmap.len() {
+            let end = file_offset
+                .checked_add(byte_len)
+                .context("tensor range overflow")?;
+            if end > mmap.len() {
                 // Truncated download or unsupported offset table; reject early.
                 bail!(
                     "tensor {name} extends past end of file (offset {}, len {}, file {})",
@@ -304,6 +369,7 @@ impl Gguf {
                 );
             }
             let idx = tensors.len();
+            ensure!(!index.contains_key(&name), "duplicate GGUF tensor {name:?}");
             index.insert(name.clone(), idx);
             tensors.push(TensorInfo {
                 name,
@@ -313,6 +379,16 @@ impl Gguf {
                 byte_len,
             });
         }
+
+        let mut ranges = tensors
+            .iter()
+            .map(|t| (t.file_offset, t.file_offset + t.byte_len))
+            .collect::<Vec<_>>();
+        ranges.sort_unstable();
+        ensure!(
+            ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "overlapping GGUF tensor data"
+        );
 
         Ok(Self {
             mmap,
@@ -370,6 +446,86 @@ impl Gguf {
     }
 }
 
-pub fn align_up(value: usize, alignment: usize) -> usize {
-    (value + alignment - 1) & !(alignment - 1)
+fn align_up(value: usize, alignment: usize) -> Result<usize> {
+    ensure!(alignment.is_power_of_two(), "invalid GGUF alignment");
+    Ok(value
+        .checked_add(alignment - 1)
+        .context("GGUF alignment overflow")?
+        & !(alignment - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn string(out: &mut Vec<u8>, text: &str) {
+        out.extend((text.len() as u64).to_le_bytes());
+        out.extend(text.as_bytes());
+    }
+
+    fn fixture(metadata: &[(&str, u32)], tensors: &[(&str, &[u64], u32, u64)]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend((metadata.len() as u64).to_le_bytes());
+        for &(key, value) in metadata {
+            string(&mut out, key);
+            out.extend(4u32.to_le_bytes());
+            out.extend(value.to_le_bytes());
+        }
+        for &(name, dims, ty, offset) in tensors {
+            string(&mut out, name);
+            out.extend((dims.len() as u32).to_le_bytes());
+            for dim in dims {
+                out.extend(dim.to_le_bytes());
+            }
+            out.extend(ty.to_le_bytes());
+            out.extend(offset.to_le_bytes());
+        }
+        out.resize((out.len() + 31) / 32 * 32 + 64, 0);
+        out
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Gguf> {
+        let mut map = memmap2::MmapMut::map_anon(bytes.len().max(1))?;
+        map[..bytes.len()].copy_from_slice(bytes);
+        Gguf::from_mmap(map.make_read_only()?)
+    }
+
+    #[test]
+    fn rejects_invalid_tensor_layouts_without_large_allocations() {
+        for tensors in [
+            vec![("x", vec![0], 0, 0)],
+            vec![("x", vec![], 0, 0)],
+            vec![("x", vec![u64::MAX, 2], 0, 0)],
+            vec![("x", vec![u64::MAX / 2], 0, 0)],
+            vec![("x", vec![1], 0, u64::MAX - 31)],
+            vec![("x", vec![1], 0, 1)],
+            vec![("x", vec![1], 999, 0)],
+            vec![("x", vec![16, 2], quant::GGML_TYPE_Q8_0, 0)],
+            vec![("x", vec![1], 0, 0), ("x", vec![1], 0, 32)],
+            vec![("x", vec![16], 0, 0), ("y", vec![1], 0, 32)],
+        ] {
+            let entries = tensors
+                .iter()
+                .map(|(n, d, t, o)| (*n, d.as_slice(), *t, *o))
+                .collect::<Vec<_>>();
+            assert!(parse(&fixture(&[], &entries)).is_err(), "{tensors:?}");
+        }
+        assert!(parse(&fixture(&[], &[("x", &[8], 0, 0), ("y", &[8], 0, 32)])).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_metadata_invalid_alignment_and_truncation() {
+        assert!(parse(&fixture(&[("a", 1), ("a", 2)], &[])).is_err());
+        for alignment in [0, 3, u32::MAX] {
+            assert!(parse(&fixture(&[("general.alignment", alignment)], &[])).is_err());
+        }
+        assert!(align_up(usize::MAX, 32).is_err());
+        assert_eq!(quant::tensor_nbytes(quant::GGML_TYPE_F32, u64::MAX), None);
+        let bytes = fixture(&[], &[("x", &[16], 0, 0)]);
+        for end in 1..bytes.len() {
+            assert!(parse(&bytes[..end]).is_err(), "prefix {end}");
+        }
+    }
 }

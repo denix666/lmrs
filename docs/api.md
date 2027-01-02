@@ -30,13 +30,18 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ## `GET /health`
 
 ```json
-{"status":"ok","version":"0.2.6","model":"qwen3-0.6b-q8_0","n_ctx":16384,"slots":2,"backend":"cpu","device":null,"default_temperature":1.0}
+{"status":"ok","version":"0.2.8","model":"qwen3-0.6b-q8_0","n_ctx":16384,"slots":2,"backend":"cpu","device":null,"default_temperature":1.0}
 ```
 
 The response also includes `rope` (effective policy, factor, original/model
 context, attention factor) and `memory` (resolved formats, budgets, required
 RAM/VRAM, per-device placement, recurrent state and attention block size), plus
 the GGUF `architecture`.
+
+`serving` reports resolved admission, buffering and deadline limits. `/health`
+and its `/ready` alias return HTTP 503 when the inference worker has exited or
+shutdown has begun. `GET /metrics` returns payload-free JSON counters, timing
+histograms and process RSS. See [serving limits and diagnostics](serving.md).
 
 Mixed CPU/GPU execution reports `backend: "hybrid"`. Memory metadata includes
 `cpu_layers`, `gpu_layers` and `weights_cpu_bytes` alongside the existing GPU
@@ -51,11 +56,13 @@ OpenAI-style model list containing the loaded model and its configured
 
 Supported request fields:
 
-- `model` (echoed in the response)
+- `model` (loaded model ID or an explicitly configured alias; unknown IDs return 404)
 - `messages` with roles `system`, `developer` (mapped to system), `user`,
   `assistant`, `tool` (with `tool_call_id`), plus assistant `tool_calls` and
   `reasoning_content` on history messages
-- `tools`, `tool_choice` (`"none"` strips tools from the prompt)
+- `tools`, `tool_choice` (`none`, `auto`, `required` or a named function)
+- `response_format` (`text`, `json_object` or `json_schema`)
+- `parallel_tool_calls`, `constrain_tools` and `tools[].function.strict`
 - `temperature`, `top_p`, `top_k`, `repetition_penalty`, `seed`
 - `max_tokens` / `max_completion_tokens`
 - `stop` (string or array)
@@ -68,6 +75,11 @@ Supported request fields:
 Responses follow the OpenAI chat completion schema. When thinking is enabled,
 reasoning is returned in `message.reasoning_content` (non-streaming) and in SSE
 deltas as `delta.reasoning_content` and `delta.reasoning`.
+
+Sampling ranges are validated: `top_p` is in (0,1], `top_k` is between 0 and the
+vocabulary size, and `repetition_penalty` is in [0.01,100]. Invalid values are
+rejected rather than silently clamped. See [structured output](structured-output.md)
+for schema coverage, native tool constraints, completion rules and alias setup.
 
 `temperature` must be a finite number in `[0, 2]`. Omission or `null` uses the
 server's saved `temperature`; an explicit value, including `0`, overrides it for

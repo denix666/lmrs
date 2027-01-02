@@ -264,6 +264,9 @@ fn fresh_profile(base: &Config, candidate: &Candidate, hw: &Hardware, context: u
     Config {
         host: base.host.clone(),
         port: base.port,
+        model_aliases: base.model_aliases.clone(),
+        constrain_tools: base.constrain_tools,
+        quality_profile: base.quality_profile,
         backend: Backend::Cpu,
         model: Some(candidate.selection.clone()),
         ctx_size: context,
@@ -366,6 +369,13 @@ fn freeze_plan(mut cfg: Config, plan: &MemoryPlan) -> Config {
 
 fn plan_profiles(path: &Path, profiles: Vec<Config>) -> Result<Vec<Planned>> {
     let mut model = Model::open(path, MIN_CONTEXT)?;
+    ensure!(
+        model.tok.protocol().supports_tools()
+            || profiles
+                .iter()
+                .all(|cfg| cfg.quality_profile != crate::quality::Profile::Agent),
+        "agent profile requires a model with a native tool protocol"
+    );
     ensure!(
         model.cfg.context_len >= MIN_CONTEXT,
         "selected model supports {} context tokens, below the optimizer minimum {MIN_CONTEXT}",
@@ -579,19 +589,21 @@ pub(crate) fn run_worker<T: serde::de::DeserializeOwned>(
         .stderr
         .take()
         .context("missing benchmark diagnostics")?;
-    fn drain(mut reader: impl Read) -> io::Result<Vec<u8>> {
+    fn drain(mut reader: impl Read) -> io::Result<(Vec<u8>, bool)> {
         let mut saved = Vec::new();
+        let mut overflow = false;
+        const LIMIT: usize = 8 * 1024 * 1024;
         let mut buffer = [0u8; 8192];
         loop {
             let n = reader.read(&mut buffer)?;
             if n == 0 {
                 break;
             }
-            if saved.len() < 1024 * 1024 {
-                saved.extend_from_slice(&buffer[..n.min(1024 * 1024 - saved.len())]);
-            }
+            let keep = n.min(LIMIT.saturating_sub(saved.len()));
+            saved.extend_from_slice(&buffer[..keep]);
+            overflow |= keep < n;
         }
-        Ok(saved)
+        Ok((saved, overflow))
     }
     let out = std::thread::spawn(move || drain(stdout));
     let err = std::thread::spawn(move || drain(stderr));
@@ -635,9 +647,13 @@ pub(crate) fn run_worker<T: serde::de::DeserializeOwned>(
     ensure!(
         status.success(),
         "{command} failed: {}",
-        String::from_utf8_lossy(&diagnostics)
+        String::from_utf8_lossy(&diagnostics.0)
     );
-    serde_json::from_slice(&output).context("invalid optimization worker result")
+    ensure!(
+        !output.1,
+        "{command} report exceeded the 8 MiB output budget"
+    );
+    serde_json::from_slice(&output.0).context("invalid optimization worker result")
 }
 
 pub fn probe() -> Result<()> {
@@ -851,6 +867,9 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
     let minimum = minimum_context(args.ctx_size)?;
     let snapshot = ConfigSnapshot::read(&config::config_path()?)?;
     let mut base = snapshot.fresh_config();
+    base.model_aliases = args.model_aliases.clone();
+    base.constrain_tools = args.constrain_tools;
+    base.quality_profile = args.quality_profile.unwrap_or_default();
     if let Some(host) = &args.host {
         base.host = host.clone();
     }
@@ -1121,6 +1140,16 @@ pub fn run(args: &ServerArgs) -> Result<Optimization> {
         eprintln!(
             "  Some control checks failed. This is the best measured candidate, not a fully passing agent profile."
         );
+    }
+    if let Some(validation) = &temperature_calibration.validation {
+        eprintln!(
+            "  Independent validation: {}/{} passed ({:?} profile).",
+            validation.passed(),
+            validation.samples.len(),
+            validation.profile
+        );
+    } else if let Some(error) = &temperature_calibration.validation_failure {
+        eprintln!("  Independent validation unavailable: {error}");
     }
     if !calibrated.supports_tools {
         eprintln!(

@@ -2,23 +2,25 @@
 //! decode across slots and chunked prefill.
 
 use crate::bench::init_threads;
+use crate::constraints::{GuidanceFactory, OutputConstraint};
 use crate::model::{ForwardGroup, KvCache, Model};
 use crate::parser::{Delta, OutputParser, StopGate};
 use crate::sampler::{Sampler, SamplingParams};
+use crate::serving::{EventSender, Failure, Runtime, ServingOptions};
 use crate::tokenizer::{ByteDecoder, Tokenizer};
 use anyhow::{Result, bail};
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, Sender, channel, error::TryRecvError};
 
 /// Large batches amortize weight dequantization and GEMM packing. Reduce the
 /// chunk while another slot is decoding to keep streamed output responsive.
 pub const PREFILL_CHUNK: usize = 128;
 const RESPONSIVE_PREFILL_CHUNK: usize = 32;
 
-#[derive(Debug, Clone)]
 pub struct GenerationRequest {
     pub initial_reasoning: bool,
     pub tool_schemas: Vec<serde_json::Value>,
@@ -30,7 +32,8 @@ pub struct GenerationRequest {
     pub max_tokens: usize,
     pub sampling: SamplingParams,
     pub stop: Vec<String>,
-    pub events: UnboundedSender<StreamEvent>,
+    pub events: EventSender,
+    pub constraint: Option<OutputConstraint>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,7 +45,7 @@ pub enum StreamEvent {
         completion_tokens: usize,
         cached_tokens: usize,
     },
-    Error(String),
+    Error(Failure),
 }
 
 #[derive(Debug, Clone)]
@@ -58,26 +61,65 @@ pub struct EngineInfo {
 }
 
 pub struct EngineHandle {
-    tx: Option<Sender<GenerationRequest>>,
+    tx: Option<Sender<QueuedRequest>>,
     worker: Option<std::thread::JoinHandle<()>>,
     pub info: Arc<EngineInfo>,
     pub tokenizer: Arc<Tokenizer>,
+    pub runtime: Arc<Runtime>,
+    pub constraints: Arc<GuidanceFactory>,
+}
+
+struct QueuedRequest {
+    request: GenerationRequest,
+    submitted: Instant,
 }
 
 impl EngineHandle {
-    pub async fn submit(
-        &self,
-        request: GenerationRequest,
-    ) -> std::result::Result<(), tokio::sync::mpsc::error::SendError<GenerationRequest>> {
-        match &self.tx {
-            Some(tx) => tx.send(request).await,
-            None => Err(tokio::sync::mpsc::error::SendError(request)),
+    pub async fn submit(&self, request: GenerationRequest) -> std::result::Result<(), Failure> {
+        if !self.is_ready() {
+            return Err(Failure::new(
+                "engine_unavailable",
+                "inference engine is not accepting requests",
+            ));
         }
+        let context = request.events.context().clone();
+        if !context.reserve_tokens(request.prompt_tokens.len()) {
+            context.finish("rejected");
+            return Err(Failure::new(
+                "server_overloaded",
+                "buffered prompt token limit reached",
+            ));
+        }
+        context.queue();
+        self.tx
+            .as_ref()
+            .unwrap()
+            .try_send(QueuedRequest {
+                request,
+                submitted: Instant::now(),
+            })
+            .map_err(|_| {
+                context.finish("rejected");
+                Failure::new(
+                    "server_overloaded",
+                    "inference queue is full or unavailable",
+                )
+            })
+    }
+
+    pub fn is_ready(&self) -> bool {
+        !self.runtime.stopping.load(Ordering::Acquire)
+            && self.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
     }
 }
 
 impl Drop for EngineHandle {
     fn drop(&mut self) {
+        self.runtime.stopping.store(true, Ordering::Release);
         // Close admission, then wait for the owner of model/CUDA resources.
         // A detached CUDA destructor racing process exit can crash the driver.
         drop(self.tx.take());
@@ -105,7 +147,10 @@ struct GenState {
     started: Instant,
     last_progress: Instant,
     status: &'static str,
-    events: UnboundedSender<StreamEvent>,
+    events: EventSender,
+    prefill_finished: Option<Instant>,
+    first_output: bool,
+    generated_bytes: usize,
     prompt_len: usize,
     cached_tokens: usize,
     turn_checkpoint: Option<usize>,
@@ -118,16 +163,36 @@ struct GenState {
     generated: Vec<u32>,
     completion_tokens: usize,
     phase: Phase,
+    constraint: Option<OutputConstraint>,
+    metrics_recorded: bool,
 }
 
 impl GenState {
     fn is_cancelled(&self) -> bool {
         self.events.is_closed()
     }
+    fn record_metrics(&mut self) {
+        if self.metrics_recorded {
+            return;
+        }
+        let context = self.events.context();
+        if let Some(finished) = self.prefill_finished {
+            context.runtime.observe("decode", finished.elapsed());
+        }
+        context.record_generation(
+            self.completion_tokens,
+            self.cached_tokens,
+            self.parser.tool_parse_stats(),
+        );
+        self.metrics_recorded = true;
+    }
 }
 
 impl Drop for GenState {
     fn drop(&mut self) {
+        self.record_metrics();
+        let context = self.events.context();
+        context.finish(self.status);
         eprintln!(
             "[engine] id={} status={} prompt_tokens={} cached_tokens={} completion_tokens={} elapsed={:.2}s",
             self.id,
@@ -152,11 +217,22 @@ enum StepOutcome {
 }
 
 /// Spawn the inference scheduler thread. `threads == 0` selects logical CPUs.
+#[cfg(test)]
 pub fn spawn_engine(
     model: Model,
     model_id: String,
     n_slots: usize,
     threads: usize,
+) -> Result<EngineHandle> {
+    spawn_engine_with_options(model, model_id, n_slots, threads, ServingOptions::default())
+}
+
+pub fn spawn_engine_with_options(
+    model: Model,
+    model_id: String,
+    n_slots: usize,
+    threads: usize,
+    serving: ServingOptions,
 ) -> Result<EngineHandle> {
     let hw_threads = if threads > 0 {
         threads
@@ -181,30 +257,42 @@ pub fn spawn_engine(
         slots: n_slots,
     });
     let tokenizer = model.tok.clone();
-    let (tx, rx) = channel::<GenerationRequest>(128);
+    let runtime = Runtime::new(serving, n_ctx, n_slots)?;
+    let (tx, rx) = channel::<QueuedRequest>(runtime.limits.request_limit);
+    let worker_runtime = runtime.clone();
     let worker = std::thread::Builder::new()
         .name("lmrs-engine".to_string())
-        .spawn(move || scheduler_loop(model, kvs, rx))
+        .spawn(move || scheduler_loop(model, kvs, rx, worker_runtime))
         .map_err(|e| anyhow::anyhow!("failed to spawn engine thread: {e}"))?;
     Ok(EngineHandle {
         tx: Some(tx),
         worker: Some(worker),
         info,
         tokenizer,
+        runtime,
+        constraints: Arc::new(GuidanceFactory::default()),
     })
 }
 
-fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<GenerationRequest>) {
+fn scheduler_loop(
+    model: Model,
+    mut kvs: Vec<KvCache>,
+    mut rx: Receiver<QueuedRequest>,
+    runtime: Arc<Runtime>,
+) {
     crate::kernels::configure_compute_thread();
     let n_slots = kvs.len();
     let n_ctx = model.max_ctx;
     let mut gens: Vec<Option<GenState>> = (0..n_slots).map(|_| None).collect();
-    let mut queue: VecDeque<GenerationRequest> = VecDeque::new();
+    let mut queue: VecDeque<QueuedRequest> = VecDeque::new();
     // Only tokens whose complete forward pass succeeded are represented here.
     // Idle slots retain their K/V data; no extra full-sized cache is allocated.
     let mut prefixes: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
 
     loop {
+        if runtime.stopping.load(Ordering::Acquire) {
+            rx.close();
+        }
         loop {
             match rx.try_recv() {
                 Ok(req) => queue.push_back(req),
@@ -212,9 +300,37 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
             }
         }
 
+        queue.retain(|queued| {
+            let events = &queued.request.events;
+            if events.is_closed() {
+                return false;
+            }
+            if queued.submitted.elapsed()
+                >= Duration::from_millis(runtime.limits.options.queue_timeout_ms)
+            {
+                events.fail(Failure::new(
+                    "queue_timeout",
+                    "request expired while waiting for an inference slot",
+                ));
+                return false;
+            }
+            if events.context().expired() {
+                events.fail(Failure::new("request_timeout", "request deadline exceeded"));
+                return false;
+            }
+            true
+        });
+
         // Release disconnected slots before matching queued requests to their
         // retained prefixes, so cancellation does not force a cache miss.
         for g in &mut gens {
+            if let Some(state) = g.as_ref() {
+                if state.events.context().expired() {
+                    state
+                        .events
+                        .fail(Failure::new("request_timeout", "request deadline exceeded"));
+                }
+            }
             if g.as_ref().is_some_and(GenState::is_cancelled) {
                 *g = None;
             }
@@ -229,14 +345,15 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
             let Some((free, cached_tokens)) = choose_prefix_slot_with(
                 &prefixes,
                 available,
-                &next.prompt_tokens,
+                &next.request.prompt_tokens,
                 |slot, matched| model.reusable_prefix(&kvs[slot], matched),
             ) else {
                 break;
             };
-            let Some(req) = queue.pop_front() else {
+            let Some(queued) = queue.pop_front() else {
                 break;
             };
+            let req = queued.request;
             if req.events.is_closed() {
                 continue;
             }
@@ -270,23 +387,36 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
                 None
             };
             if let Some(msg) = error {
-                let _ = req.events.send(StreamEvent::Error(msg));
+                req.events.fail(msg.into());
                 continue;
             }
             let max_tokens = req.max_tokens.min(max_gen);
+            req.events
+                .context()
+                .runtime
+                .observe("queue", queued.submitted.elapsed());
+            if !req.events.context().start() {
+                continue;
+            }
+            let restore_started = Instant::now();
             if let Err(error) = model.restore_cache(&mut kvs, free, cached_tokens) {
                 prefixes[free].clear();
-                let _ = req.events.send(StreamEvent::Error(format!(
+                req.events.fail(Failure::from(format!(
                     "cannot restore prefix state: {error:#}"
                 )));
                 continue;
             }
+            req.events
+                .context()
+                .runtime
+                .observe("cache_restore", restore_started.elapsed());
             prefixes[free].truncate(cached_tokens);
             let sampler = Sampler::new(req.sampling.seed);
-            let mut parser = match model.tok.mistral_format() {
-                Some(format) => OutputParser::for_mistral(format, &req.tool_schemas),
-                None => OutputParser::for_request(req.initial_reasoning, &req.tool_schemas),
-            };
+            let mut parser = model.tok.protocol().parser(
+                req.initial_reasoning,
+                &req.tool_schemas,
+                req.constraint.as_ref().is_some_and(|c| c.json_output),
+            );
             parser.reserve_tool_call_ids(&req.prior_tool_call_ids);
             let slot_state = GenState {
                 id: req.id,
@@ -294,6 +424,9 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
                 last_progress: Instant::now(),
                 status: "cancelled",
                 events: req.events,
+                prefill_finished: None,
+                first_output: false,
+                generated_bytes: 0,
                 prompt_len,
                 cached_tokens,
                 turn_checkpoint: req.turn_checkpoint,
@@ -305,6 +438,8 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
                 decoder: ByteDecoder::new(),
                 generated: Vec::new(),
                 completion_tokens: 0,
+                constraint: req.constraint,
+                metrics_recorded: false,
                 phase: Phase::Prefill {
                     tokens: req.prompt_tokens,
                     processed: cached_tokens,
@@ -353,9 +488,7 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
                         // A failed forward may have overwritten only some layers.
                         prefixes[si].clear();
                         g.status = "error";
-                        let _ = g
-                            .events
-                            .send(StreamEvent::Error(format!("inference error: {err:#}")));
+                        g.events.fail(format!("inference error: {err:#}").into());
                         StepOutcome::Finished
                     }
                 }
@@ -421,13 +554,24 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
                         let Some(Some(logits)) = logits_all.get(j) else {
                             prefixes[si].clear();
                             g.status = "error";
-                            let _ = g.events.send(StreamEvent::Error(
-                                "inference error: no logits produced for decode".to_string(),
-                            ));
+                            g.events.fail(
+                                "inference error: no logits produced for decode"
+                                    .to_string()
+                                    .into(),
+                            );
                             gens[si] = None;
                             continue;
                         };
-                        let token = g.sampler.sample(logits, &g.sampling, &g.generated);
+                        let token = match sample_next(g, logits) {
+                            Ok(token) => token,
+                            Err(error) => {
+                                g.status = "error";
+                                g.events
+                                    .fail(Failure::new("generation_error", error.to_string()));
+                                gens[si] = None;
+                                continue;
+                            }
+                        };
                         match process_token(&model, g, token) {
                             TokenOutcome::Continue => {
                                 g.phase = Phase::Decode {
@@ -447,7 +591,7 @@ fn scheduler_loop(model: Model, mut kvs: Vec<KvCache>, mut rx: Receiver<Generati
                         prefixes[si].clear();
                         if let Some(g) = gens[si].as_mut() {
                             g.status = "error";
-                            let _ = g.events.send(StreamEvent::Error(msg.clone()));
+                            g.events.fail(msg.clone().into());
                         }
                         gens[si] = None;
                     }
@@ -565,6 +709,12 @@ fn step_prefill(
     if !last {
         return Ok(StepOutcome::Continue);
     }
+    slot_state.prefill_finished = Some(Instant::now());
+    slot_state
+        .events
+        .context()
+        .runtime
+        .observe("prefill", slot_state.started.elapsed());
     let logits = out
         .into_iter()
         .next()
@@ -573,9 +723,7 @@ fn step_prefill(
     if slot_state.is_cancelled() {
         return Ok(StepOutcome::Cancelled);
     }
-    let token = slot_state
-        .sampler
-        .sample(&logits, &slot_state.sampling, &slot_state.generated);
+    let token = sample_next(slot_state, &logits)?;
     match process_token(model, slot_state, token) {
         TokenOutcome::Continue => {
             let prompt_len = slot_state.prompt_len;
@@ -595,9 +743,41 @@ fn step_prefill(
     }
 }
 
+fn sample_next(state: &mut GenState, logits: &[f32]) -> Result<u32> {
+    anyhow::ensure!(
+        !logits.is_empty() && logits.iter().all(|v| v.is_finite()),
+        "model produced non-finite or empty logits"
+    );
+    if let Some(constraint) = &mut state.constraint {
+        let started = Instant::now();
+        let mut masked = logits.to_vec();
+        constraint.mask(&mut masked)?;
+        let token = state
+            .sampler
+            .sample(&masked, &state.sampling, &state.generated);
+        constraint.consume(token)?;
+        state
+            .events
+            .context()
+            .runtime
+            .observe("constraint", started.elapsed());
+        Ok(token)
+    } else {
+        Ok(state
+            .sampler
+            .sample(logits, &state.sampling, &state.generated))
+    }
+}
+
 fn process_token(model: &Model, slot_state: &mut GenState, token: u32) -> TokenOutcome {
     if slot_state.is_cancelled() {
         return TokenOutcome::Finished;
+    }
+    if slot_state.completion_tokens == 0 {
+        let context = slot_state.events.context();
+        context
+            .runtime
+            .observe("time_to_first_token", context.received.elapsed());
     }
     if std::env::var_os("LMRS_TRACE_TOKENS").is_some() {
         eprintln!(
@@ -625,6 +805,23 @@ fn process_token(model: &Model, slot_state: &mut GenState, token: u32) -> TokenO
     }
     slot_state.generated.push(token);
     let bytes = model.tok.token_to_bytes(token);
+    slot_state.generated_bytes = slot_state.generated_bytes.saturating_add(bytes.len());
+    if slot_state.generated_bytes
+        > slot_state
+            .events
+            .context()
+            .runtime
+            .limits
+            .options
+            .max_output_bytes
+    {
+        slot_state.events.fail(Failure::new(
+            "output_limit",
+            "generated output byte limit reached",
+        ));
+        slot_state.status = "error";
+        return TokenOutcome::Finished;
+    }
     let text = slot_state.decoder.push(bytes);
     let mut stopped = false;
     if !text.is_empty() {
@@ -650,6 +847,18 @@ fn finish_gen(slot_state: &mut GenState, reason: &str) {
     if slot_state.is_cancelled() {
         return;
     }
+    if reason == "stop" {
+        if let Some(constraint) = &mut slot_state.constraint {
+            if slot_state.stop_gate.is_stopped() || !constraint.accepting().unwrap_or(false) {
+                slot_state.status = "error";
+                slot_state.events.fail(Failure::new(
+                    "constraint_incomplete",
+                    "generation ended before its output constraint was satisfied",
+                ));
+                return;
+            }
+        }
+    }
     slot_state.status = "completed";
     let tail = slot_state.decoder.finish();
     if !tail.is_empty() {
@@ -669,6 +878,20 @@ fn finish_gen(slot_state: &mut GenState, reason: &str) {
         .parser
         .finish_with_eos(reason == "stop" && !slot_state.stop_gate.is_stopped());
     emit_deltas(slot_state, deltas);
+    if slot_state.is_cancelled() {
+        return;
+    }
+    if reason == "stop" {
+        if let Some(constraint) = &slot_state.constraint {
+            if let Err(error) = constraint.validate_complete() {
+                slot_state.status = "error";
+                slot_state
+                    .events
+                    .fail(Failure::new("constraint_validation", error.to_string()));
+                return;
+            }
+        }
+    }
     let tool_stats = slot_state.parser.tool_parse_stats();
     if tool_stats.repaired > 0 || tool_stats.malformed > 0 || tool_stats.unknown > 0 {
         eprintln!(
@@ -681,17 +904,42 @@ fn finish_gen(slot_state: &mut GenState, reason: &str) {
     } else {
         reason.to_string()
     };
-    let _ = slot_state.events.send(StreamEvent::Done {
-        finish_reason: final_reason,
-        prompt_tokens: slot_state.prompt_len,
-        completion_tokens: slot_state.completion_tokens,
-        cached_tokens: slot_state.cached_tokens,
-    });
+    slot_state.record_metrics();
+    if slot_state
+        .events
+        .send(StreamEvent::Done {
+            finish_reason: final_reason,
+            prompt_tokens: slot_state.prompt_len,
+            completion_tokens: slot_state.completion_tokens,
+            cached_tokens: slot_state.cached_tokens,
+        })
+        .is_err()
+    {
+        slot_state.status = "error";
+    }
 }
 
 fn emit_deltas(slot_state: &mut GenState, deltas: Vec<Delta>) {
     for delta in deltas {
-        let _ = slot_state.events.send(StreamEvent::Delta(delta));
+        if let Some(constraint) = &mut slot_state.constraint {
+            if let Err(error) = constraint.observe(&delta) {
+                slot_state.status = "error";
+                slot_state
+                    .events
+                    .fail(Failure::new("constraint_validation", error.to_string()));
+                break;
+            }
+        }
+        if !slot_state.first_output {
+            let context = slot_state.events.context();
+            context
+                .runtime
+                .observe("time_to_first_output", context.received.elapsed());
+            slot_state.first_output = true;
+        }
+        if slot_state.events.send(StreamEvent::Delta(delta)).is_err() {
+            break;
+        }
     }
 }
 
@@ -701,13 +949,16 @@ mod tests {
 
     #[test]
     fn recovered_tool_call_finishes_as_tool_calls_instead_of_stop() {
-        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut receiver) = crate::serving::test_channel();
         let mut state = GenState {
             id: "tool-recovery".into(),
             started: Instant::now(),
             last_progress: Instant::now(),
             status: "running",
             events,
+            prefill_finished: None,
+            first_output: false,
+            generated_bytes: 0,
             prompt_len: 16,
             cached_tokens: 0,
             turn_checkpoint: None,
@@ -723,6 +974,8 @@ mod tests {
             ),
             decoder: ByteDecoder::new(),
             generated: Vec::new(),
+            constraint: None,
+            metrics_recorded: false,
             completion_tokens: 8,
             phase: Phase::Decode {
                 pending: None,
@@ -759,10 +1012,11 @@ mod tests {
         model.set_backend(backend, 0, 1).unwrap();
         let engine = spawn_engine(model, "hybrid-test".into(), 1, 4).unwrap();
         async fn generate(engine: &EngineHandle, prompt_tokens: Vec<u32>) -> (String, usize) {
-            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (events, mut rx) = crate::serving::test_channel();
             engine
                 .submit(GenerationRequest {
                     id: "hybrid-prefix".into(),
+                    constraint: None,
                     initial_reasoning: false,
                     tool_schemas: Vec::new(),
                     prior_tool_call_ids: Vec::new(),
@@ -871,10 +1125,11 @@ mod tests {
                 .take_while(|(a, b)| a == b)
                 .count();
             let length = tokens.len();
-            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (events, mut rx) = crate::serving::test_channel();
             engine
                 .submit(GenerationRequest {
                     id: "chat-turn-checkpoint".into(),
+                    constraint: None,
                     initial_reasoning: false,
                     tool_schemas: Vec::new(),
                     prior_tool_call_ids: Vec::new(),
@@ -981,10 +1236,11 @@ mod tests {
         async fn generate(engine: &EngineHandle, messages: serde_json::Value) -> (String, usize) {
             let messages: Vec<crate::chat::Message> = serde_json::from_value(messages).unwrap();
             let prompt = crate::chat::render_prompt(&messages, None, false);
-            let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (events, mut receiver) = crate::serving::test_channel();
             engine
                 .submit(GenerationRequest {
                     initial_reasoning: false,
+                    constraint: None,
                     tool_schemas: Vec::new(),
                     prior_tool_call_ids: Vec::new(),
                     id: "gpu-slot-regression".into(),

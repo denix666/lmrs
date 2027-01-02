@@ -30,6 +30,12 @@ pub struct Config {
     pub enable_thinking: bool,
     /// Default sampling temperature when an API request does not specify one.
     pub temperature: f64,
+    pub serving: crate::serving::ServingOptions,
+    /// Additional explicit API identifiers for the one loaded model.
+    pub model_aliases: Vec<String>,
+    /// Constrain advertised tool names/arguments unless a request overrides it.
+    pub constrain_tools: bool,
+    pub quality_profile: crate::quality::Profile,
 }
 
 impl Default for Config {
@@ -46,6 +52,10 @@ impl Default for Config {
             threads: 0,
             enable_thinking: false,
             temperature: crate::sampler::DEFAULT_TEMPERATURE,
+            serving: crate::serving::ServingOptions::default(),
+            model_aliases: Vec::new(),
+            constrain_tools: false,
+            quality_profile: crate::quality::Profile::default(),
         }
     }
 }
@@ -241,6 +251,19 @@ fn save_at(
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        self.serving.validate()?;
+        let aliases = self
+            .model_aliases
+            .iter()
+            .collect::<std::collections::HashSet<_>>();
+        ensure!(
+            aliases.len() == self.model_aliases.len()
+                && aliases.len() <= 64
+                && aliases
+                    .iter()
+                    .all(|name| !name.trim().is_empty() && name.len() <= 256),
+            "invalid or duplicate model aliases"
+        );
         ensure!(!self.host.trim().is_empty(), "host must not be empty");
         ensure!(
             (64..=u32::MAX as usize).contains(&self.ctx_size),
@@ -302,6 +325,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_and_quality_settings_survive_configuration_roundtrip() {
+        let cfg = Config {
+            model_aliases: vec!["local".into(), "probe".into()],
+            constrain_tools: true,
+            quality_profile: crate::quality::Profile::Agent,
+            ..Default::default()
+        };
+        let restored: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.model_aliases, cfg.model_aliases);
+        assert!(restored.constrain_tools);
+        assert_eq!(restored.quality_profile, crate::quality::Profile::Agent);
+        let mut duplicate = restored;
+        duplicate.model_aliases.push("probe".into());
+        assert!(duplicate.validate().is_err());
+    }
 
     #[test]
     fn temperature_is_backward_compatible_persistent_and_validated() {

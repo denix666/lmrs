@@ -7,6 +7,7 @@ mod calibration;
 mod catalog;
 mod chat;
 mod config;
+mod constraints;
 #[cfg(feature = "cuda")]
 mod cuda;
 mod download;
@@ -23,11 +24,15 @@ mod options;
 mod parser;
 #[cfg(any(feature = "cuda", test))]
 mod placement;
+mod protocol;
+mod quality;
 mod quant;
 mod rope;
 mod sampler;
+mod schema;
 mod sentencepiece;
 mod server;
+mod serving;
 mod startup;
 #[cfg(test)]
 mod test_fixture;
@@ -63,6 +68,8 @@ enum Commands {
     /// Internal isolated temperature-calibration worker
     #[command(hide = true)]
     OptimizeTemperatureProbe,
+    /// Evaluate a model/task profile in an isolated worker without changing saved settings
+    Evaluate(calibration::EvalArgs),
     /// Detect hardware and show recommended models
     Detect {
         /// Context size to use for memory estimates
@@ -135,6 +142,7 @@ fn main() -> Result<()> {
     match command {
         Commands::OptimizeProbe => optimize::probe(),
         Commands::OptimizeTemperatureProbe => calibration::probe(),
+        Commands::Evaluate(args) => calibration::run_evaluation(args),
         Commands::Detect { ctx_size, slots } => cmd_detect(ctx_size, slots),
         Commands::Models { ctx_size, slots } => cmd_models(ctx_size, slots),
         Commands::Pull { model } => cmd_pull(&model),
