@@ -430,7 +430,9 @@ pub fn tool_grammar(
         !selected.is_empty(),
         "tool_choice requires an advertised function"
     );
-    let marker = if matches!(protocol, Protocol::MistralJson | Protocol::Ministral) {
+    let marker = if protocol == Protocol::MiniCpm5 {
+        crate::minicpm5::TOOL_OPEN
+    } else if matches!(protocol, Protocol::MistralJson | Protocol::Ministral) {
         "[TOOL_CALLS]"
     } else {
         "<tool_call>"
@@ -447,8 +449,13 @@ pub fn tool_grammar(
         let args = format!("args_{index}");
         let call = format!("call_{index}");
         match protocol {
-            Protocol::Qwen35 | Protocol::Qwen36 => {
-                rules.push_str(&xml_call(&call, tool, &schema)?);
+            Protocol::Qwen35 | Protocol::Qwen36 | Protocol::MiniCpm5 => {
+                rules.push_str(&xml_call(
+                    &call,
+                    tool,
+                    &schema,
+                    protocol == Protocol::MiniCpm5,
+                )?);
             }
             Protocol::Ministral => {
                 rules.push_str(&format!(
@@ -520,7 +527,7 @@ pub fn tool_grammar(
     ))
 }
 
-fn xml_call(call: &str, tool: &ToolSchema, schema: &Value) -> Result<String> {
+fn xml_call(call: &str, tool: &ToolSchema, schema: &Value, minicpm5: bool) -> Result<String> {
     // Native XML values are raw strings or JSON. Root composition and references
     // cannot be translated faithfully by this adapter and are rejected explicitly.
     let root = schema
@@ -567,10 +574,48 @@ fn xml_call(call: &str, tool: &ToolSchema, schema: &Value) -> Result<String> {
             "unsupported XML parameter name"
         );
         let rule = format!("{call}_parameter_{index}");
-        let raw_string = value.get("type").and_then(Value::as_str) == Some("string");
+        let raw_string = value.get("type").and_then(Value::as_str) == Some("string")
+            || minicpm5 && crate::minicpm5::string_parameter(value);
         let value_rule = format!("{rule}_value");
+        if minicpm5 {
+            let open = literal(&format!(
+                "<param name=\"{}\">",
+                crate::minicpm5::attribute(name)
+            ));
+            if raw_string {
+                let raw = format!("{rule}_RAW").to_ascii_uppercase();
+                let cdata = format!("{rule}_CDATA").to_ascii_uppercase();
+                let text = xml_string(value, r"\]\]>")?;
+                rules.push_str(&format!(
+                    "{rule}: {open} ({value_rule}_raw | {} {value_rule}_cdata)\n{value_rule}_raw[suffix={}]: {raw}\n{value_rule}_cdata[suffix={}]: {cdata}\n{raw}: {text} & ~/(?s:.*)[<&](?s:.*)/\n{cdata}: {text}\n",
+                    literal("<![CDATA["),literal("</param>"),literal("]]></param>")
+                ));
+            } else {
+                let scalar = value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ty| matches!(ty, "integer" | "number" | "boolean" | "null"));
+                let (prefix, suffix) = if scalar {
+                    (String::new(), "</param>")
+                } else {
+                    (format!("{} ", literal("<![CDATA[")), "]]></param>")
+                };
+                rules.push_str(&format!(
+                    "{rule}: {open} {prefix}{value_rule} {}\n{value_rule}: %json {}\n",
+                    literal(suffix),
+                    schema_text(value)?
+                ));
+            }
+            let optional = if required.contains(&json!(name)) {
+                ""
+            } else {
+                "?"
+            };
+            parameters.push(format!("({rule} ws){optional}"));
+            continue;
+        }
         let value_production = if raw_string {
-            xml_string(value)?
+            xml_string(value, r"<\/(parameter|function|tool_call)>")?
         } else {
             format!("%json {}", schema_text(value)?)
         };
@@ -596,14 +641,22 @@ fn xml_call(call: &str, tool: &ToolSchema, schema: &Value) -> Result<String> {
     }
     rules.push_str(&format!(
         "{call}: head ws {} ws {} {}\n",
-        literal(&format!("<function={}>", tool.name)),
+        literal(&if minicpm5 {
+            format!(" name=\"{}\">", crate::minicpm5::attribute(&tool.name))
+        } else {
+            format!("<function={}>", tool.name)
+        }),
         parameters.join(" "),
-        literal("</function>\n</tool_call>")
+        literal(if minicpm5 {
+            "</function>"
+        } else {
+            "</function>\n</tool_call>"
+        })
     ));
     Ok(rules)
 }
 
-fn xml_string(schema: &Value) -> Result<String> {
+fn xml_string(schema: &Value, forbidden: &str) -> Result<String> {
     for key in schema
         .as_object()
         .context("string schema must be an object")?
@@ -640,9 +693,7 @@ fn xml_string(schema: &Value) -> Result<String> {
         "invalid XML string length bounds"
     );
     let end = maximum.map(|v| v.to_string()).unwrap_or_default();
-    let mut regex = format!(
-        "/(?s:.{{{minimum},{end}}})/ & ~/(?s:.*)<\\/(parameter|function|tool_call)>(?s:.*)/"
-    );
+    let mut regex = format!("/(?s:.{{{minimum},{end}}})/ & ~/(?s:.*){forbidden}(?s:.*)/");
     if let Some(value) = schema.get("const") {
         regex.push_str(&format!(
             " & {}",
@@ -771,6 +822,12 @@ mod tests {
     }
 
     fn tokenizer(protocol: Protocol) -> Tokenizer {
+        if protocol == Protocol::MiniCpm5 {
+            return Tokenizer::from_gguf(
+                &Gguf::open(&crate::test_fixture::minicpm5_model(false)).unwrap(),
+            )
+            .unwrap();
+        }
         let path = match protocol.mistral_format() {
             Some(format) => crate::test_fixture::mistral_model(format, false),
             None => crate::test_fixture::hybrid_dense_model(false),
@@ -833,6 +890,7 @@ mod tests {
             Protocol::MistralLegacy,
             Protocol::MistralJson,
             Protocol::Ministral,
+            Protocol::MiniCpm5,
         ] {
             let tokenizer = tokenizer(protocol);
             let factory = GuidanceFactory::default();
@@ -907,6 +965,10 @@ mod tests {
                 Protocol::Ministral,
                 "[TOOL_CALLS]weather[ARGS]{\"city\":\"Vilnius\"}",
             ),
+            (
+                Protocol::MiniCpm5,
+                "<function name=\"weather\"><param name=\"city\">Vilnius</param></function>",
+            ),
         ] {
             let tokenizer = tokenizer(protocol);
             let factory = GuidanceFactory::default();
@@ -968,7 +1030,12 @@ mod tests {
 
     #[test]
     fn reasoning_ends_before_constrained_final_content() {
-        for protocol in [Protocol::Qwen3, Protocol::Qwen35, Protocol::Qwen36] {
+        for protocol in [
+            Protocol::Qwen3,
+            Protocol::Qwen35,
+            Protocol::Qwen36,
+            Protocol::MiniCpm5,
+        ] {
             let tokenizer = tokenizer(protocol);
             let factory = GuidanceFactory::default();
             let grammar = json_grammar(protocol, true, &json!({"const":{"ok":true}})).unwrap();
@@ -1001,6 +1068,50 @@ mod tests {
                 json!({"ok":true})
             );
         }
+    }
+
+    #[test]
+    fn minicpm5_constraints_and_parser_preserve_cdata_and_complex_arguments() {
+        let tokenizer = tokenizer(Protocol::MiniCpm5);
+        let factory = GuidanceFactory::default();
+        let tools = vec![ToolSchema {
+            name: "edit".into(),
+            strict: true,
+            parameters: json!({"type":"object","properties":{
+                "code":{"type":"string","enum":["a < b && literal </function>\n"]},
+                "data":{"type":"object","properties":{"items":{"type":"array","items":{"type":"integer"}}},"required":["items"],"additionalProperties":false},
+                "ok":{"type":"boolean"}},"required":["code","data","ok"],"additionalProperties":false}),
+        }];
+        let grammar = tool_grammar(
+            Protocol::MiniCpm5,
+            false,
+            &tools,
+            &ToolChoice::Named("edit".into()),
+            false,
+        )
+        .unwrap();
+        let output = "<function name=\"edit\"><param name=\"code\"><![CDATA[a < b && literal </function>\n]]></param><param name=\"data\"><![CDATA[{\"items\": [1, 2]}]]></param><param name=\"ok\">true</param></function>";
+        assert!(accepts(&factory, &tokenizer, &grammar, output, false));
+        let registry = vec![
+            json!({"type":"function","function":{"name":"edit","parameters":tools[0].parameters}}),
+        ];
+        let mut parser = Protocol::MiniCpm5.parser(false, &registry, false);
+        let deltas = parser.feed(output);
+        let mut validation = factory.compile(&tokenizer, grammar, false).unwrap();
+        validation
+            .validate_tools(&tools, &ToolChoice::Named("edit".into()), false)
+            .unwrap();
+        for delta in &deltas {
+            validation.observe(delta).unwrap();
+        }
+        assert_eq!(parser.tool_calls(), 1);
+        let Delta::ToolCall { arguments, .. } = &deltas[0] else {
+            panic!()
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(arguments).unwrap(),
+            json!({"code":"a < b && literal </function>\n","data":{"items":[1,2]},"ok":true})
+        );
     }
 
     #[test]

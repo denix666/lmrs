@@ -559,23 +559,23 @@ impl Model {
                 arch.as_str(),
                 "qwen3" | "qwen35" | "qwen35moe" | "llama" | "mistral3"
             ),
-            "unsupported model architecture {arch:?}; supported GGUF architectures are qwen3, qwen35, qwen35moe, llama (Mistral 7B) and mistral3 (Ministral 3)"
+            "unsupported model architecture {arch:?}; supported GGUF architectures are qwen3, qwen35, qwen35moe, llama (Mistral 7B/MiniCPM5) and mistral3 (Ministral 3)"
         );
-        let mistral = matches!(arch.as_str(), "llama" | "mistral3");
-        if mistral {
+        let llama_layout = matches!(arch.as_str(), "llama" | "mistral3");
+        if llama_layout {
             ensure!(
                 gguf.arch_u32("attention.sliding_window").unwrap_or(0) == 0,
-                "sliding-window attention is not supported; use Mistral 7B v0.2/v0.3 or Ministral 3"
+                "sliding-window attention is not supported by the dense Llama/Mistral path"
             );
             ensure!(
                 gguf.arch_u32("expert_count").unwrap_or(0) == 0,
-                "Mistral MoE architectures are not supported"
+                "MoE is not supported by the dense Llama/Mistral path"
             );
             ensure!(
                 !gguf.tensors.iter().any(|t| t.name.ends_with(".bias")
                     || t.name.contains("rope_freqs")
                     || t.name.contains("ffn_norm_ada")),
-                "this Mistral variant uses unsupported bias, adaptive normalization or RoPE factor tensors"
+                "this dense model uses unsupported bias, adaptive normalization or RoPE factor tensors"
             );
         }
         let cfg = Self::parse_config(&gguf)?;
@@ -628,14 +628,14 @@ impl Model {
             let attn_k = get("attn_k.weight")?;
             let attn_v = get("attn_v.weight")?;
             let attn_output = get("attn_output.weight")?;
-            let (attn_q_norm, attn_k_norm) = if mistral {
+            let (attn_q_norm, attn_k_norm) = if llama_layout {
                 ensure!(
                     gguf.tensor(&format!("blk.{i}.attn_q_norm.weight"))
                         .is_none()
                         && gguf
                             .tensor(&format!("blk.{i}.attn_k_norm.weight"))
                             .is_none(),
-                    "unexpected Q/K normalization in Mistral layer {i}"
+                    "unexpected Q/K normalization in dense Llama/Mistral layer {i}"
                 );
                 (Vec::new(), Vec::new())
             } else {
@@ -654,7 +654,8 @@ impl Model {
                 "layer {i}: norm size mismatch"
             );
             ensure!(
-                mistral || (attn_q_norm.len() == cfg.head_dim && attn_k_norm.len() == cfg.head_dim),
+                llama_layout
+                    || (attn_q_norm.len() == cfg.head_dim && attn_k_norm.len() == cfg.head_dim),
                 "layer {i}: qk norm size mismatch"
             );
             Self::expect_shape(&attn_q, 2, cfg.hidden_size, cfg.q_dim)
@@ -694,8 +695,8 @@ impl Model {
         );
         let rope_metadata = RopeMetadata::from_gguf(&gguf, cfg.context_len)?;
         ensure!(
-            !mistral || cfg.rope_dim == cfg.head_dim,
-            "Mistral requires full-head rotary dimensions"
+            !llama_layout || cfg.rope_dim == cfg.head_dim,
+            "dense Llama/Mistral models require full-head rotary dimensions"
         );
         let rope = Rope::new(
             cfg.rope_dim,

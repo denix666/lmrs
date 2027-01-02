@@ -1,6 +1,6 @@
 /// Curated catalog of models supported by the built-in inference engine.
 ///
-/// Qwen3, Qwen3.5/3.6, Mistral 7B and Ministral 3 text models. The catalog is
+/// Qwen3, Qwen3.5/3.6, Mistral/Ministral and MiniCPM5 text models. The catalog is
 /// embedded in the binary; every entry was verified to exist on Hugging Face
 /// with the listed size.
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +34,42 @@ impl ModelSpec {
 }
 
 pub const CATALOG: &[ModelSpec] = &[
+    ModelSpec {
+        id: "minicpm5-2b-q4_k_m",
+        name: "MiniCPM5 2B (Q4_K_M)",
+        repo: "openbmb/MiniCPM5-2B-GGUF",
+        filename: "MiniCPM5-2B-Q4_K_M.gguf",
+        quant: "Q4_K_M",
+        size_bytes: 1_561_318_368,
+        params_b: 2.517,
+        n_layers: 42,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 2,
+        head_dim: 128,
+        context: 131072,
+        license: "Apache-2.0",
+        description: "Compact dense reasoning/text/tools model; native XML calls and 128k context",
+    },
+    ModelSpec {
+        id: "minicpm5-2b-q8_0",
+        name: "MiniCPM5 2B (Q8_0)",
+        repo: "openbmb/MiniCPM5-2B-GGUF",
+        filename: "MiniCPM5-2B-Q8_0.gguf",
+        quant: "Q8_0",
+        size_bytes: 2_679_710_688,
+        params_b: 2.517,
+        n_layers: 42,
+        recurrent_layers: 0,
+        recurrent_state_bytes: 0,
+        cpu_only: false,
+        n_kv_heads: 2,
+        head_dim: 128,
+        context: 131072,
+        license: "Apache-2.0",
+        description: "Higher-precision MiniCPM5 2B text/tools weights",
+    },
     ModelSpec {
         id: "mistral-7b-v0.2-q4_k_m",
         name: "Mistral 7B Instruct v0.2 (Q4_K_M)",

@@ -106,6 +106,7 @@ enum Mode {
 /// calls. Handles tags split across token boundaries.
 pub struct OutputParser {
     mistral: Option<crate::mistral::Parser>,
+    minicpm5: bool,
     tool_schemas: HashMap<String, Value>,
     tool_stats: ToolParseStats,
     buf: String,
@@ -128,6 +129,7 @@ impl OutputParser {
     pub fn new() -> Self {
         Self {
             mistral: None,
+            minicpm5: false,
             tool_schemas: HashMap::new(),
             tool_stats: ToolParseStats::default(),
             buf: String::new(),
@@ -171,6 +173,20 @@ impl OutputParser {
         let mut parser = Self::new();
         parser.mistral = Some(crate::mistral::Parser::new(format, tools));
         parser
+    }
+
+    pub fn for_minicpm5(initial_reasoning: bool, tools: &[Value]) -> Self {
+        let mut parser = Self::for_request(initial_reasoning, tools);
+        parser.minicpm5 = true;
+        parser
+    }
+
+    fn tool_open(&self) -> &'static str {
+        if self.minicpm5 {
+            crate::minicpm5::TOOL_OPEN
+        } else {
+            TOOL_OPEN
+        }
     }
 
     pub fn reserve_tool_call_ids(&mut self, ids: &[String]) {
@@ -317,7 +333,8 @@ impl OutputParser {
                         }
                         return;
                     }
-                    if let Some(pos) = self.buf.find(TOOL_OPEN).filter(|_| self.parse_tools) {
+                    let tool_open = self.tool_open();
+                    if let Some(pos) = self.buf.find(tool_open).filter(|_| self.parse_tools) {
                         if pos > 0 {
                             let text: String = self.buf[..pos].to_string();
                             self.buf.drain(..pos);
@@ -325,7 +342,7 @@ impl OutputParser {
                                 out.push(Delta::Content(text));
                             }
                         }
-                        self.buf.drain(..TOOL_OPEN.len());
+                        self.buf.drain(..tool_open.len());
                         self.mode = Mode::ToolCall;
                         continue;
                     }
@@ -336,7 +353,7 @@ impl OutputParser {
                         }
                         return;
                     }
-                    let keep = partial_suffix_len(&self.buf, TOOL_OPEN);
+                    let keep = partial_suffix_len(&self.buf, tool_open);
                     let emit_len = self.buf.len() - keep;
                     if emit_len > 0 {
                         let text: String = self.buf[..emit_len].to_string();
@@ -348,16 +365,37 @@ impl OutputParser {
                     return;
                 }
                 Mode::ToolCall => {
-                    if let Some(pos) = tool_close_position(&self.buf) {
-                        let raw: String = self.buf[..pos].trim().to_string();
-                        self.buf.drain(..pos + TOOL_CLOSE.len());
+                    let close = if self.minicpm5 {
+                        crate::minicpm5::close_position(&self.buf)
+                    } else {
+                        tool_close_position(&self.buf)
+                    };
+                    if let Some(pos) = close {
+                        let (raw, close_len) = if self.minicpm5 {
+                            (
+                                format!(
+                                    "{}{}{}",
+                                    crate::minicpm5::TOOL_OPEN,
+                                    &self.buf[..pos],
+                                    crate::minicpm5::TOOL_CLOSE
+                                ),
+                                crate::minicpm5::TOOL_CLOSE.len(),
+                            )
+                        } else {
+                            (self.buf[..pos].trim().to_string(), TOOL_CLOSE.len())
+                        };
+                        self.buf.drain(..pos + close_len);
                         self.emit_tool(&raw, true, out);
                         self.mode = Mode::Content;
                         self.trim_before_content = true;
                         continue;
                     }
                     if finish {
-                        let raw = self.buf.trim().to_string();
+                        let raw = if self.minicpm5 {
+                            format!("{}{}", crate::minicpm5::TOOL_OPEN, self.buf)
+                        } else {
+                            self.buf.trim().to_string()
+                        };
                         self.buf.clear();
                         if !raw.is_empty() {
                             self.emit_tool(&raw, false, out);
@@ -373,7 +411,11 @@ impl OutputParser {
     }
 
     fn emit_tool(&mut self, raw: &str, closed: bool, out: &mut Vec<Delta>) {
-        let mut parsed = if raw.trim_start().starts_with("<function=") {
+        let mut parsed = if self.minicpm5 {
+            closed
+                .then(|| crate::minicpm5::parse_call(raw, &self.tool_schemas))
+                .flatten()
+        } else if raw.trim_start().starts_with("<function=") {
             parse_xml_tool_call(raw, &self.tool_schemas)
         } else {
             parse_tool_call(raw)
@@ -381,7 +423,11 @@ impl OutputParser {
         // Only recover explicitly terminated calls. At EOS/token-limit an open
         // payload may be missing argument data, not just punctuation.
         if parsed.is_none() && closed {
-            parsed = repair_completed_tool_json(raw, &self.tool_schemas);
+            parsed = if self.minicpm5 {
+                crate::minicpm5::repair_call(raw, &self.tool_schemas)
+            } else {
+                repair_completed_tool_json(raw, &self.tool_schemas)
+            };
             if parsed.is_some() {
                 self.tool_stats.repaired += 1;
             }
@@ -405,7 +451,11 @@ impl OutputParser {
                 if !raw.is_empty() {
                     self.tool_stats.malformed += 1;
                     // Malformed tool call: surface the raw text rather than dropping it.
-                    out.push(Delta::Content(format!("<tool_call>\n{raw}\n</tool_call>")));
+                    out.push(Delta::Content(if self.minicpm5 {
+                        raw.to_owned()
+                    } else {
+                        format!("<tool_call>\n{raw}\n</tool_call>")
+                    }));
                 }
             }
         }

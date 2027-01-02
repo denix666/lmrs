@@ -1102,6 +1102,10 @@ mod tests {
                 "RECOVERED",
                 false,
             );
+            Self::start_model(&path, options).await
+        }
+
+        async fn start_model(path: &std::path::Path, options: serving::ServingOptions) -> Self {
             let model = crate::model::Model::open(&path, 2048).unwrap();
             let engine = Arc::new(
                 crate::engine::spawn_engine_with_options(model, "fixture".into(), 1, 4, options)
@@ -1311,6 +1315,61 @@ mod tests {
             test_post(&server, &body).await.status(),
             StatusCode::BAD_REQUEST
         );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn minicpm5_native_tools_work_through_http_and_sse() {
+        let path = crate::test_fixture::minicpm5_model(false);
+        let server = TestServer::start_model(&path, serving::ServingOptions::default()).await;
+        let mut body = basic_request();
+        body["max_tokens"] = json!(256);
+        body["tools"] = json!([{"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"query":{"type":"string","const":"<tag>\n"}},"required":["query"],"additionalProperties":false}}}]);
+        body["tool_choice"] = json!({"type":"function","function":{"name":"probe"}});
+        body["parallel_tool_calls"] = json!(false);
+        for stream in [false, true] {
+            body["stream"] = json!(stream);
+            let response = test_post(&server, &body).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{}",
+                response.text().await.unwrap()
+            );
+            let raw = response.text().await.unwrap();
+            if stream {
+                assert!(raw.ends_with("data: [DONE]\n\n"));
+                let chunks = raw
+                    .lines()
+                    .filter_map(|s| s.strip_prefix("data: {").map(|s| format!("{{{s}")))
+                    .map(|s| serde_json::from_str::<Value>(&s).unwrap())
+                    .collect::<Vec<_>>();
+                assert!(
+                    chunks
+                        .iter()
+                        .any(|c| c["choices"][0]["finish_reason"] == "tool_calls")
+                );
+                let arguments = chunks
+                    .iter()
+                    .filter_map(|c| {
+                        c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str()
+                    })
+                    .collect::<String>();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&arguments).unwrap(),
+                    json!({"query":"<tag>\n"})
+                );
+            } else {
+                let answer: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(answer["choices"][0]["finish_reason"], "tool_calls");
+                let function = &answer["choices"][0]["message"]["tool_calls"][0]["function"];
+                assert_eq!(function["name"], "probe");
+                assert_eq!(
+                    serde_json::from_str::<Value>(function["arguments"].as_str().unwrap()).unwrap(),
+                    json!({"query":"<tag>\n"})
+                );
+            }
+        }
         server.stop().await;
     }
 

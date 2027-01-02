@@ -26,7 +26,7 @@ pub struct Config {
     pub slots: usize,
     /// Worker threads for compute. 0 means auto (all logical CPUs).
     pub threads: usize,
-    /// Default thinking mode for Qwen3 when a request does not specify it.
+    /// Default thinking mode for supported models when a request does not specify it.
     pub enable_thinking: bool,
     /// Default sampling temperature when an API request does not specify one.
     pub temperature: f64,

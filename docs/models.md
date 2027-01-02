@@ -17,6 +17,7 @@ extension alone does not establish compatibility.
 
 The catalog also includes Mistral 7B Instruct v0.2/v0.3 and Ministral 3 3B/8B
 Instruct 2512. See [Mistral models](mistral.md) for IDs, tool protocols and validation.
+MiniCPM5-2B is available in Q4_K_M and Q8_0; see [MiniCPM5](minicpm5.md).
 
 `lmrs --select-model` shows every catalog entry with a status for the selected
 backend, context, slots and current free memory:

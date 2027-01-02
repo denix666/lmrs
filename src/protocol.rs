@@ -17,6 +17,8 @@ pub enum Protocol {
     MistralLegacy,
     MistralJson,
     Ministral,
+    #[serde(rename = "minicpm5")]
+    MiniCpm5,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -57,10 +59,13 @@ impl Protocol {
         self != Self::MistralLegacy
     }
     pub fn supports_thinking(self) -> bool {
-        matches!(self, Self::Qwen3 | Self::Qwen35 | Self::Qwen36)
+        matches!(
+            self,
+            Self::Qwen3 | Self::Qwen35 | Self::Qwen36 | Self::MiniCpm5
+        )
     }
     pub fn starts_in_reasoning(self, thinking: bool) -> bool {
-        thinking && matches!(self, Self::Qwen35 | Self::Qwen36)
+        thinking && matches!(self, Self::Qwen35 | Self::Qwen36 | Self::MiniCpm5)
     }
 
     pub fn capabilities(self) -> Value {
@@ -68,7 +73,7 @@ impl Protocol {
             "preserve_thinking":self == Self::Qwen36,"input":["text"],"output":["text"],
             "response_formats":["text","json_object","json_schema"],
             "constrained_tools":self.supports_tools(),
-            "xml_tool_schema_subset":matches!(self, Self::Qwen35 | Self::Qwen36)})
+            "xml_tool_schema_subset":matches!(self, Self::Qwen35 | Self::Qwen36 | Self::MiniCpm5)})
     }
 
     pub fn render(
@@ -121,6 +126,12 @@ impl Protocol {
         } else {
             messages
         };
+        if self == Self::MiniCpm5 {
+            return Ok(Prompt {
+                text: crate::minicpm5::render(messages, tools, options.thinking)?,
+                turn_prefix_bytes: None,
+            });
+        }
         if let Some(format) = self.mistral_format() {
             return Ok(Prompt {
                 text: mistral::render(format, messages, tools)?,
@@ -153,6 +164,9 @@ impl Protocol {
     ) -> OutputParser {
         if json_output {
             return OutputParser::for_request(initial_reasoning, &[]);
+        }
+        if self == Self::MiniCpm5 {
+            return OutputParser::for_minicpm5(initial_reasoning, tools);
         }
         match self.mistral_format() {
             Some(format) => OutputParser::for_mistral(format, tools),
@@ -261,6 +275,7 @@ mod tests {
             Protocol::Qwen36,
             Protocol::MistralJson,
             Protocol::Ministral,
+            Protocol::MiniCpm5,
         ] {
             let reference = protocol
                 .render(&ordered, None, ChatOptions::default())

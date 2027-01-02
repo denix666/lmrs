@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 
-/// GGUF tokenization for Qwen BPE, Mistral SentencePiece BPE and Tekken.
+/// GGUF tokenization for Qwen/MiniCPM5 byte BPE, Mistral SentencePiece BPE and Tekken.
 pub struct Tokenizer {
     qwen35: bool,
     tekken: bool,
@@ -26,6 +26,7 @@ pub struct Tokenizer {
 
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let minicpm5 = crate::minicpm5::is_model(g);
         let model = g.get_str("tokenizer.ggml.model").unwrap_or("");
         ensure!(
             matches!(model, "gpt2" | "llama"),
@@ -62,7 +63,9 @@ impl Tokenizer {
         let mut token_bytes = Vec::with_capacity(tokens.len());
         for (i, tok) in tokens.iter().enumerate() {
             let ty = token_type[i];
-            let bytes = if matches!(g.arch(), "llama" | "mistral3")
+            let bytes = if minicpm5 && crate::minicpm5::output_token(tok) {
+                tok.as_bytes().to_vec()
+            } else if matches!(g.arch(), "llama" | "mistral3")
                 && matches!(tok.as_str(), "[TOOL_CALLS]" | "[ARGS]" | "[CALL_ID]")
             {
                 tok.as_bytes().to_vec()
@@ -160,7 +163,9 @@ impl Tokenizer {
             }
         }
         // Qwen3 stops on <|im_end|> and <|endoftext|>.
-        for name in if matches!(g.arch(), "llama" | "mistral3") {
+        for name in if minicpm5 {
+            &["</s>", "<|im_end|>"][..]
+        } else if matches!(g.arch(), "llama" | "mistral3") {
             &[][..]
         } else {
             &["<|im_end|>", "<|endoftext|>"][..]
@@ -172,8 +177,37 @@ impl Tokenizer {
             }
         }
 
-        let mistral_format = crate::mistral::Format::from_gguf(g, &token_to_id)?;
-        let protocol = crate::protocol::Protocol::from_architecture(g.arch(), mistral_format)?;
+        let protocol = if minicpm5 {
+            ensure!(
+                model == "gpt2" && !add_bos,
+                "MiniCPM5 requires byte BPE and explicit template BOS"
+            );
+            ensure!(
+                bos_id == token_to_id.get("<s>").copied(),
+                "MiniCPM5 BOS metadata does not match its template"
+            );
+            for token in [
+                "<s>",
+                "</s>",
+                "<|im_start|>",
+                "<|im_end|>",
+                "<think>",
+                "</think>",
+                "<function",
+                "</function>",
+                "<param",
+                "</param>",
+            ] {
+                ensure!(
+                    token_to_id.contains_key(token),
+                    "missing MiniCPM5 token {token}"
+                );
+            }
+            crate::protocol::Protocol::MiniCpm5
+        } else {
+            let format = crate::mistral::Format::from_gguf(g, &token_to_id)?;
+            crate::protocol::Protocol::from_architecture(g.arch(), format)?
+        };
         let direct_tokens = if tekken {
             token_bytes
                 .iter()
@@ -237,7 +271,11 @@ impl Tokenizer {
     /// Encode text, recognizing special tokens (e.g. `<|im_start|>`, `<tool_call>`, ` thinking`).
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let normalized_storage;
-        let text = if text.is_ascii() || self.tekken || self.sentencepiece.is_some() {
+        let text = if text.is_ascii()
+            || self.tekken
+            || self.sentencepiece.is_some()
+            || self.protocol == crate::protocol::Protocol::MiniCpm5
+        {
             text
         } else {
             normalized_storage = text.nfc().collect::<String>();
@@ -297,7 +335,9 @@ impl Tokenizer {
             spm.encode(text, prefix, out);
             return;
         }
-        let pieces = if self.tekken {
+        let pieces = if self.protocol == crate::protocol::Protocol::MiniCpm5 {
+            pretokenize_minicpm5(text)
+        } else if self.tekken {
             pretokenize_tekken(text)
         } else {
             pretokenize(text, self.qwen35)
@@ -478,6 +518,39 @@ impl Tokenizer {
     pub fn token_to_bytes(&self, id: u32) -> &[u8] {
         self.token_bytes(id)
     }
+}
+
+fn pretokenize_minicpm5(text: &str) -> Vec<&str> {
+    // The official tokenizer isolates Unicode number groups of 1..3 first,
+    // then applies its word/punctuation expression to the remaining segments.
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut digits = 0;
+    let mut digit_start = 0;
+    for (index, ch) in text.char_indices() {
+        if is_n(ch) {
+            if digits == 0 {
+                pieces.extend(pretokenize(&text[start..index], false));
+                digit_start = index;
+            }
+            digits += 1;
+            if digits == 3 {
+                start = index + ch.len_utf8();
+                pieces.push(&text[digit_start..start]);
+                digits = 0;
+            }
+        } else if digits > 0 {
+            pieces.push(&text[digit_start..index]);
+            start = index;
+            digits = 0;
+        }
+    }
+    if digits > 0 {
+        pieces.push(&text[digit_start..]);
+    } else {
+        pieces.extend(pretokenize(&text[start..], false));
+    }
+    pieces
 }
 
 fn pretokenize_tekken(text: &str) -> Vec<&str> {

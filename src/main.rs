@@ -17,6 +17,7 @@ mod hardware;
 mod hybrid;
 mod kernels;
 mod memory;
+mod minicpm5;
 mod mistral;
 mod model;
 mod optimize;

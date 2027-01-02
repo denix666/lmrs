@@ -234,6 +234,86 @@ pub fn mistral_model(format: crate::mistral::Format, quantized: bool) -> PathBuf
     write_gguf(meta, tensors)
 }
 
+pub fn minicpm5_model(quantized: bool) -> PathBuf {
+    let source = mistral_model(crate::mistral::Format::Tekken, quantized);
+    let g = crate::gguf::Gguf::open(&source).unwrap();
+    let mut meta = g
+        .metadata
+        .iter()
+        .filter(|(key, _)| {
+            !key.contains("rope.scaling.") && !key.ends_with("attention.temperature_scale")
+        })
+        .map(|(key, value)| (key.replace("mistral3.", "llama."), value.clone()))
+        .collect::<Vec<_>>();
+    let set = |meta: &mut Vec<(String, V)>, key: &str, value: V| {
+        if let Some(entry) = meta.iter_mut().find(|(name, _)| name == key) {
+            entry.1 = value;
+        } else {
+            meta.push((key.into(), value));
+        }
+    };
+    set(&mut meta, "general.architecture", V::String("llama".into()));
+    set(
+        &mut meta,
+        "tokenizer.ggml.pre",
+        V::String("minicpm5".into()),
+    );
+    set(&mut meta, "tokenizer.ggml.add_bos_token", V::Bool(false));
+    set(&mut meta, "tokenizer.ggml.bos_token_id", V::U32(256));
+    set(&mut meta, "tokenizer.ggml.eos_token_id", V::U32(257));
+    let V::Array(tokens) = &mut meta
+        .iter_mut()
+        .find(|(key, _)| key == "tokenizer.ggml.tokens")
+        .unwrap()
+        .1
+    else {
+        unreachable!()
+    };
+    for (index, token) in [
+        "<s>",
+        "</s>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<function",
+        "</function>",
+        "<param",
+        "</param>",
+        "<tools>",
+        "</tools>",
+        "<unk>",
+        "<extra>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(dest) = tokens.get_mut(256 + index) {
+            *dest = V::String(token.into());
+        }
+    }
+    let mut tensors = g
+        .tensors
+        .iter()
+        .map(|t| {
+            (
+                t.name.clone(),
+                t.dims.iter().map(|&n| n as usize).collect(),
+                t.ty,
+                g.data(t).to_vec(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let embedding = g.tensor("token_embd.weight").unwrap();
+    tensors.push((
+        "output.weight".into(),
+        embedding.dims.iter().map(|&n| n as usize).collect(),
+        embedding.ty,
+        g.data(embedding).to_vec(),
+    ));
+    write_gguf(meta, tensors)
+}
+
 /// A deterministic protocol fixture: emit a scripted tool call after a user
 /// prompt, then acknowledge the client's tool-error result on the next step.
 pub fn tool_feedback_model(

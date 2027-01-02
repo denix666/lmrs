@@ -14,6 +14,7 @@
 | [CLI reference](cli.md) | Commands and server options. |
 | [Model catalog](models.md) | All model choices, memory-fit statuses and Qwen3.5-9B artifact details. |
 | [Mistral models](mistral.md) | Mistral 7B / Ministral 3 support, tokenization, chat/tools and validation. |
+| [MiniCPM5](minicpm5.md) | MiniCPM5-2B, byte BPE, reasoning, native XML tools and validation. |
 | [Configuration](configuration.md) | Saved settings, context capacity, RoPE, KV formats and memory planning. |
 | [systemd service](systemd.md) | Installation, service management, logs and startup at boot. |
 | [CUDA](cuda.md) | GPU selection, weight storage, KV offload and concurrent slots. |

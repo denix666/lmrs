@@ -30,7 +30,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ## `GET /health`
 
 ```json
-{"status":"ok","version":"0.2.9","model":"qwen3-0.6b-q8_0","n_ctx":16384,"slots":2,"backend":"cpu","device":null,"default_temperature":1.0}
+{"status":"ok","version":"0.2.10","model":"qwen3-0.6b-q8_0","n_ctx":16384,"slots":2,"backend":"cpu","device":null,"default_temperature":1.0}
 ```
 
 The response also includes `rope` (effective policy, factor, original/model

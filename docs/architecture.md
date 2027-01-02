@@ -4,7 +4,7 @@
 
 ## Engine overview
 
-`lmrs` implements its own GGUF loader, Qwen and Mistral inference engine, BPE
+`lmrs` implements its own GGUF loader, Qwen/Mistral/MiniCPM5 inference engine, BPE
 tokenizer, sampler, scheduler and OpenAI-compatible HTTP API. It does not link
 or shell out to llama.cpp or any C/C++ inference library. Application dependencies
 are Rust crates. The optional CUDA backend dynamically loads NVIDIA's driver and
@@ -13,7 +13,7 @@ cuBLAS libraries and runs project-owned PTX kernels.
 ## Supported features
 
 - **Own inference engine**: Qwen3 dense, Qwen3.5 dense hybrid, Qwen3.6 hybrid MoE,
-  Mistral 7B v0.2/v0.3 and Ministral 3 3B/8B text models from GGUF files, CPU inference
+  Mistral 7B v0.2/v0.3, Ministral 3 3B/8B and MiniCPM5-2B text models from GGUF files, CPU inference
   with AVX2/FMA/F16C fused quantized kernels and runtime CPU feature dispatch.
 - **CUDA backend**: FP16 or native Q4_K/Q5_K/Q6_K/Q8_0 weights, FP16 activations,
   FP32 GEMM accumulation/reductions/logits, with layer, matrix-row
@@ -32,11 +32,12 @@ cuBLAS libraries and runs project-owned PTX kernels.
   `finish_reason: "tool_calls"`), and tool result messages.
   Mistral adds SentencePiece/Tekken text protocols and native tool markers for
   v0.3/Ministral 3; see [Mistral support](mistral.md).
+  MiniCPM5 adds its native ChatML/reasoning template and XML/CDATA function calls.
 - **Concurrent generation**: multiple KV-cache slots, chunked prefill so long
   prompts do not block other slots, batched decode across active slots.
 - **Prefix reuse**: idle slots retain valid K/V data and reuse the longest
   exact token prefix on the next request, including across sessions.
-- **Model management**: built-in catalog of Qwen and Mistral GGUF models on Hugging Face
+- **Model management**: built-in catalog of supported GGUF models on Hugging Face
   with streaming download (progress, resume-friendly temporary file, disk space
   checks), persistent selection, and hardware/RAM-fit detection.
 - **Practical CLI**: `detect`, `models`, `pull`, `run`, `serve`, `bench`,
@@ -76,6 +77,7 @@ See [CUDA](cuda.md), [multi-GPU execution](multi-gpu.md), and
 | `token_cache.rs` | Byte-bounded sharded exact-piece cache and cache metrics. |
 | `sentencepiece.rs` | Mistral SentencePiece BPE from GGUF vocabulary scores, metaspace and byte fallback. |
 | `mistral.rs` | Mistral text templates, tool-result association and streaming native tool-call parsing. |
+| `minicpm5.rs` | MiniCPM5 template, XML/CDATA calls and bounded typed-literal decoding. |
 | `model.rs` | Model loading, dense CPU inference, backend dispatch, cache lifecycle and tiled attention. |
 | `hybrid.rs` | Qwen3.5 dense FFN / Qwen3.6 MoE, Gated DeltaNet, gated attention and CPU recurrent state. |
 | `options.rs` / `rope.rs` | Persistent context policy, native/linear/YaRN scaling and batch-local rotary tables. |
@@ -105,7 +107,7 @@ All modules above are under [`src/`](../src/).
 ## Limitations and roadmap
 
 - Supported GGUF architectures are `qwen3`, text-only `qwen35`/`qwen35moe`,
-  `llama` for Mistral 7B v0.2/v0.3, and text-only `mistral3` for Ministral 3.
+  `llama` for Mistral 7B v0.2/v0.3 and MiniCPM5-2B, and text-only `mistral3` for Ministral 3.
   Vision/video, MTP speculative decoding and other model families are future work.
 - CUDA supports layer, matrix-row and expert distribution. Attention/KV head
   sharding is not implemented in tensor/expert modes; use layer mode for

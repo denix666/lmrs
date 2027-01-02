@@ -7,7 +7,7 @@
 Serving, benchmarks and quality evaluation use the same adapter for prompt
 rendering, reasoning boundaries, tool history and output parsing. The supported
 protocols are Qwen3 JSON tools, Qwen3.5/3.6 XML tools, Mistral v0.2 text, Mistral
-v0.3 JSON tool arrays and Ministral 3 native name/argument markers.
+v0.3 JSON tool arrays, Ministral 3 native name/argument markers and MiniCPM5 XML/CDATA calls.
 
 `/health` and `/v1/models` expose protocol capabilities. Tool results must match
 their pending assistant calls. Duplicate IDs inside one group and missing
@@ -46,7 +46,7 @@ token vocabulary and llguidance. It does not rewrite a completed answer.
 ```
 
 The supplied schema is included in the model's system instructions so its field
-names and descriptions inform generation. Qwen reasoning can precede the final
+names and descriptions inform generation. Supported reasoning protocols can precede the final
 JSON and is returned separately. Protocol-like strings inside JSON values remain
 literal content. `json_object` requires an object; `json_schema` can describe
 other JSON roots too. A supplied schema is enforced even if its `strict` flag is
@@ -98,7 +98,7 @@ the tools.
 
 ### Native XML subset
 
-Qwen3.5/3.6 string parameters are native raw text, unlike JSON arguments. Their
+Qwen3.5/3.6 and MiniCPM5 string parameters are native text, unlike JSON arguments. Their
 constrained XML adapter currently supports:
 
 - Object roots with `properties`, `required`, `additionalProperties` and common
@@ -114,6 +114,11 @@ Root composition/references and raw-string `format` are not supported by this
 XML adapter. Native closing delimiters cannot occur inside raw string values.
 Unsupported schemas produce an explicit error. JSON-output schemas and the
 JSON/native-JSON tool families use the broader llguidance schema subset.
+
+MiniCPM5 permits XML closing tags inside CDATA string values. Its constrained
+raw-string payload excludes the CDATA terminator `]]>`; complex JSON arguments
+are wrapped in CDATA and independently validated after parsing. See
+[MiniCPM5](minicpm5.md) for native framing and history behavior.
 
 ## Bounds and completion semantics
 

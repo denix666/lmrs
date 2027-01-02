@@ -62,10 +62,10 @@ pub struct ServerArgs {
     /// Task suite used for temperature calibration and quality evaluation
     #[arg(long, value_enum)]
     pub quality_profile: Option<crate::quality::Profile>,
-    /// Enable Qwen3 thinking by default
+    /// Enable thinking for models with a reasoning protocol
     #[arg(long, conflicts_with = "no_thinking")]
     pub thinking: bool,
-    /// Disable Qwen3 thinking by default
+    /// Disable thinking by default
     #[arg(long)]
     pub no_thinking: bool,
 }

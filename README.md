@@ -10,7 +10,7 @@
 
 </div>
 
-- Qwen3, Qwen3.5 and Qwen3.6 text inference from GGUF models.
+- Qwen3/3.5/3.6, Mistral/Ministral and MiniCPM5 text inference from GGUF models.
 - OpenAI-compatible API with streaming, reasoning and tool calling.
 - Quantized weights, configurable context, concurrent requests and prefix caching.
 
